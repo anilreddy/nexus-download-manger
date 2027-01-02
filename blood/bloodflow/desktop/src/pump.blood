@@ -153,6 +153,15 @@ pub fn PumpLive.progress(live: PumpLive, id: u64) -> Option<bloodflow.download.C
     })
 }
 
+/// The entry whose transfer is running now, when one is: the id [[PumpLive.begin]] set and
+/// [[PumpLive.clear]] has not yet cleared. The shell reads it to aim a shutdown stop at the
+/// transfer that is actually running, and to know whether one is.
+pub fn PumpLive.active(live: PumpLive) -> Option<u64> {
+    std.sync.Mutex.with<PumpLiveState, Option<u64>>(live.state, |mut st: PumpLiveState| -> Option<u64> {
+        st.active
+    })
+}
+
 /// A started exchange, in whichever shape it started: a fresh one, or one continued from a
 /// recovery record.
 pub enum PumpBegun {
@@ -213,6 +222,8 @@ pub fn Pump.begin_next(c: Controller) -> Option<PumpStarted>
 
 /// What finishing one pumped exchange produced.
 pub struct PumpFinished {
+    /// The entry the exchange belonged to: the row the answer settles on.
+    pub id: u64,
     /// The queue, with the engine's answer recorded.
     pub controller: Controller,
     /// The engine's own result.
@@ -233,12 +244,12 @@ pub fn Pump.finish(c: Controller, id: u64, move begun: PumpBegun, at_ms: u64, li
         .Fresh { begun: fresh } => {
             let started: bloodflow.download.Begun = fresh
             let done: Finished = Controller.complete_chunked(c, id, started, at_ms, live)
-            PumpFinished { controller: done.controller, result: done.result }
+            PumpFinished { id: id, controller: done.controller, result: done.result }
         },
         .Resumed { begun: resumed } => {
             let continued: bloodflow.download.ResumeBegun = resumed
             let done: Finished = Controller.complete_resumed_chunked(c, id, continued, at_ms, live)
-            PumpFinished { controller: done.controller, result: done.result }
+            PumpFinished { id: id, controller: done.controller, result: done.result }
         },
     }
 }

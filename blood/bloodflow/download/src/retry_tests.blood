@@ -40,13 +40,13 @@ priv fn rt_tls_refused() -> DownloadResult {
     DownloadResult {
         outcome: .TlsUnavailable,
         code: "tls_unavailable",
-        message: "tls_unavailable: no verified TLS stack exists at 0.0.30",
+        message: "tls_unavailable: 0.0.30 supplies no TLS this project may safely integrate",
         url: "https://127.0.0.1:9/x.bin",
         directory: "/tmp",
         progress: Transfer {
             received: 0u64, written: 0u64, expected: .None,
         },
-        error: .Some(bloodflow.core.EngineError.new(.Tls, "no verified TLS stack exists")),
+        error: .Some(bloodflow.core.EngineError.new(.Tls, "no TLS this project may safely integrate")),
     }
 }
 

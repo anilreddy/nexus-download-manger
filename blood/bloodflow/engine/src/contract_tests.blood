@@ -97,7 +97,7 @@ test "start is single-worker and idempotent" {
         let _ = DownloadEngine.create_download(request)
         let started = DownloadEngine.start(id, request_number(40u64))
         assert started.is_fresh()
-        assert started.state is .Running
+        assert started.state is .Connecting
         assert MemoryControl.worker_count(id) == 1u64
         let again = DownloadEngine.start(id, request_number(41u64))
         assert again.outcome is .AlreadyApplied
@@ -138,7 +138,7 @@ test "resume keeps validated bytes and runs again" {
         let paused_revision = DownloadEngine.pause(id, request_number(61u64), 5_000u64).revision
         let resumed = DownloadEngine.resume(id, request_number(62u64))
         assert resumed.is_fresh()
-        assert resumed.state is .Running
+        assert resumed.state is .Resuming
         assert resumed.revision == paused_revision + 1u64
         let snapshot = DownloadEngine.status(id)?
         assert snapshot.downloaded_bytes == 400u64
@@ -177,7 +177,7 @@ test "a retryable failure is retried and a final failure is not" {
         assert DownloadEngine.status(id)?.is_retryable()
         let retried = DownloadEngine.resume(id, request_number(81u64))
         assert retried.is_fresh()
-        assert retried.state is .Running
+        assert retried.state is .Resuming
         let snapshot = DownloadEngine.status(id)?
         assert snapshot.retry_count == 1u64
         assert snapshot.last_error is .None
@@ -321,5 +321,42 @@ test "a rejected command describes the state it kept" {
         let described = answer.describe()
         assert described.contains("state=created")
         assert described.contains("revision=0")
+    }
+}
+
+test "pause is accepted while connecting, before any byte flows" {
+    provide { DownloadEngine.Memory } {
+        let _ = DownloadEngine.initialize()?
+        let request = registration(16u64, 1_000u64)
+        let id = request.task_id
+        let _ = DownloadEngine.create_download(request)
+        let started = DownloadEngine.start(id, request_number(160u64))
+        assert started.state is .Connecting
+        let paused = DownloadEngine.pause(id, request_number(161u64), 5_000u64)
+        assert paused.is_fresh()
+        assert paused.state is .Paused
+        assert MemoryControl.worker_count(id) == 0u64
+        let snapshot = DownloadEngine.status(id)?
+        assert snapshot.state is .Paused
+        assert snapshot.downloaded_bytes == 0u64
+    }
+}
+
+test "cancel is accepted while resuming" {
+    provide { DownloadEngine.Memory } {
+        let _ = DownloadEngine.initialize()?
+        let request = registration(17u64, 1_000u64)
+        let id = request.task_id
+        let _ = DownloadEngine.create_download(request)
+        let _ = DownloadEngine.start(id, request_number(170u64))
+        let _ = MemoryControl.advance(id, 400u64)
+        let _ = DownloadEngine.pause(id, request_number(171u64), 5_000u64)
+        let resumed = DownloadEngine.resume(id, request_number(172u64))
+        assert resumed.state is .Resuming
+        let cancelled = DownloadEngine.cancel(id, request_number(173u64), false)
+        assert cancelled.is_fresh()
+        assert cancelled.state is .Cancelled
+        assert MemoryControl.worker_count(id) == 0u64
+        assert DownloadEngine.status(id)?.downloaded_bytes == 400u64
     }
 }

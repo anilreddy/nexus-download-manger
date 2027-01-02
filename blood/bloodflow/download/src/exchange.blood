@@ -134,7 +134,7 @@ pub fn connect_deadline(connect_timeout_ms: u64) -> std.os.Timespec {
 /// Validates, dials and writes the request, answering either a live exchange or the refusal.
 ///
 /// The steps are the phase's own, and each refuses before the next one runs: the URL, through
-/// [[Target.parse]]; `https`, refused here because no verified TLS stack exists at 0.0.30; the
+/// [[Target.parse]]; `https`, refused here because 0.0.30 supplies no TLS this project may safely integrate; the
 /// destination, through `bloodflow.http.Destination.issues`; the file name, through
 /// `bloodflow.core.is_safe_filename`; the endpoint, through `bloodflow.net.Endpoint.parse`; the connection,
 /// through `bloodflow.net.Connection.open_with_timeout` under [[default_connect_timeout_ms]]; and the request bytes, written once.

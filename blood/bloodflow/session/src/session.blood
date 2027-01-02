@@ -323,7 +323,9 @@ priv fn Session.note(
             .Running => running_kind,
             .Created => running_kind,
             .Queued => running_kind,
+            .Connecting => running_kind,
             .Initializing => running_kind,
+            .Resuming => running_kind,
             .Pausing => .DownloadPaused,
             .Cancelling => .DownloadCancelled,
         }

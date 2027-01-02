@@ -76,10 +76,16 @@ pub fn QueueRecord.entry(r: bloodflow.storage.QueueRecord) -> Entry {
 }
 
 /// The stored state a queue status is.
+///
+/// The file's vocabulary has no step before bytes flow, so a row caught connecting or resuming
+/// saves as downloading: it was moving when the application stopped, and it restores as paused
+/// like any other moving row.
 priv fn state_of(s: bloodflow.ui.Status) -> bloodflow.storage.QueueState {
     match s {
         .Queued => .Queued,
         .Downloading => .Downloading,
+        .Connecting => .Downloading,
+        .Resuming => .Downloading,
         .Paused => .Paused,
         .Completed => .Completed,
         .Failed => .Failed,

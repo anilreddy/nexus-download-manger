@@ -7,12 +7,16 @@ namespace bloodflow.core;
 /// Phase 0 (`docs/blood-migration/engine-contract.md`), so the current Rust engine, a future
 /// Blood engine and the application share one vocabulary. `Pausing` and `Cancelling` are stated
 /// explicitly rather than synthesized, because a provider must be able to say that a checkpoint
-/// is not durable yet.
+/// is not durable yet. `Connecting` and `Resuming` name the two steps a transfer passes through
+/// before bytes flow: `Connecting` is the dial and the written request, `Resuming` the resume
+/// validation before a continued transfer.
 @derive(std.Eq, std.Ord, Copy, Show)
 pub enum State {
     Created,
     Queued,
+    Connecting,
     Initializing,
+    Resuming,
     Running,
     Pausing,
     Paused,
@@ -40,7 +44,9 @@ pub fn State.as_str(s: State) -> str {
     match s {
         .Created => "created",
         .Queued => "queued",
+        .Connecting => "connecting",
         .Initializing => "initializing",
+        .Resuming => "resuming",
         .Running => "running",
         .Pausing => "pausing",
         .Paused => "paused",
@@ -60,7 +66,12 @@ pub fn State.is_terminal(s: State) -> bool {
 
 /// Whether transfer work may be in progress right now.
 pub fn State.is_active(s: State) -> bool {
-    s is .Initializing || s is .Running || s is .Pausing || s is .Cancelling
+    s is .Connecting
+        || s is .Initializing
+        || s is .Resuming
+        || s is .Running
+        || s is .Pausing
+        || s is .Cancelling
 }
 
 /// Whether the provider must be able to answer `status` without doing work.
@@ -86,7 +97,7 @@ pub fn State.allows(s: State, c: Command) -> bool {
         .Statistics => true,
         .Create => false,
         .Start => s is .Created || s is .Queued,
-        .Pause => s is .Initializing || s is .Running,
+        .Pause => s is .Connecting || s is .Initializing || s is .Resuming || s is .Running,
         .Resume => s is .Paused || s is .Failed,
         .Cancel => is_cancellable(s),
         .Shutdown => is_settleable(s),
@@ -102,9 +113,9 @@ pub fn State.accepted_state(s: State, c: Command) -> Option<State> {
         return .None
     }
     match c {
-        .Start => .Some(.Initializing),
+        .Start => .Some(.Connecting),
         .Pause => .Some(.Pausing),
-        .Resume => .Some(.Initializing),
+        .Resume => .Some(.Resuming),
         .Cancel => .Some(.Cancelling),
         .Create => .None,
         .Status => .None,
@@ -117,7 +128,9 @@ pub fn State.accepted_state(s: State, c: Command) -> Option<State> {
 priv fn is_cancellable(s: State) -> bool {
     s is .Created
         || s is .Queued
+        || s is .Connecting
         || s is .Initializing
+        || s is .Resuming
         || s is .Running
         || s is .Pausing
         || s is .Paused

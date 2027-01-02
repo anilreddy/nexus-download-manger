@@ -44,6 +44,32 @@ priv fn focused_screen() -> Screen {
     }
 }
 
+/// Drives the queue through the pump the way the shell's loop does, on this thread: Space only
+/// asks for a begin, so a test that wants the transfer's answer begins the exchange, finishes
+/// it, and settles it, chained until nothing is ready. The shell does the same steps with the
+/// finish on its pump task; the order and the outcome are the same.
+priv fn drive_queue(mut s: Screen, live: bloodflow.desktop.PumpLive)
+    needs {
+        std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, bloodflow.storage.StorageSink,
+    } {
+    // The shell clears the request when it begins, before the exchange is driven; the test
+    // does the same, so the flag the key left behind does not survive the drive.
+    s.pump_requested = false
+    let more: bool = true
+    while more {
+        match Screen.begin_next(mut s) {
+            .None => more = false,
+            .Some(next) => {
+                let started: bloodflow.desktop.PumpStarted = next
+                let done: bloodflow.desktop.PumpFinished = bloodflow.desktop.Pump.finish(
+                    started.controller, started.id, started.begun, STAMP, live,
+                )
+                Screen.settle_pump(mut s, move done, STAMP)
+            },
+        }
+    }
+}
+
 /// A screen with two queued downloads in it, focused and ready for input.
 priv fn two_downloads() -> Screen {
     let s: Screen = focused_screen()
@@ -518,7 +544,15 @@ test "Start with no selection drives the queue through the pump, and a refused d
         s.controller.entries[0].url = "http://127.0.0.1:9/one.bin"
         s.controller.entries[1].url = "http://127.0.0.1:9/two.bin"
         s.selected = .None
+        // Space only asks: the screen no longer drives the pump from the key, so nothing has
+        // failed yet — the request is what the key leaves behind.
         press(mut s, false, false, "Space", live)
+        assert s.pump_requested
+        assert s.controller.entries[0].status is bloodflow.ui.Status.Queued
+        assert s.controller.entries[1].status is bloodflow.ui.Status.Queued
+        // The shell's drive, on this thread: begin, finish, settle, chained.
+        drive_queue(mut s, live)
+        assert !s.pump_requested
         assert s.controller.entries[0].status is bloodflow.ui.Status.Failed
         assert s.controller.entries[1].status is bloodflow.ui.Status.Failed
         assert s.controller.entries[0].error is .Some

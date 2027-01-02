@@ -13,7 +13,7 @@ namespace bloodflow.download;
 /// the header use one number rather than two rules.
 @derive(std.Eq, Show)
 pub struct Target {
-    /// Whether the URL asked for `https`. Such a target is refused at `begin`: 0.0.30 has no TLS here.
+    /// Whether the URL asked for `https`. Such a target is refused at `begin`: 0.0.30 supplies no TLS this project may safely integrate.
     pub secure: bool,
     /// The host to dial, without the brackets an IPv6 literal wears in a URL.
     pub host: str,

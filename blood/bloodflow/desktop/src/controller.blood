@@ -64,11 +64,17 @@ pub fn Controller.open(settings: Settings) -> Controller {
     Controller { settings: settings.clone(), entries: empty, next_id: 1u64 }
 }
 
+/// Whether `status` holds a slot: a row that is connecting, resuming or downloading owns a live
+/// transfer, even though no byte may have flowed yet.
+priv fn is_running(status: bloodflow.ui.Status) -> bool {
+    status is .Downloading || status is .Connecting || status is .Resuming
+}
+
 /// How many downloads are running right now.
 pub fn Controller.running(c: Controller) -> u64 {
     let count: u64 = 0u64
     for i in 0..c.entries.len() {
-        if c.entries[i].status is .Downloading {
+        if is_running(c.entries[i].status) {
             count = count + 1u64
         }
     }
@@ -328,7 +334,8 @@ pub fn policy_of(s: Settings) -> bloodflow.storage.OverwritePolicy {
 
 /// What starting a download produced: the engine's own handle, and the queue that now says it is running.
 pub struct Started {
-    /// The queue, with the entry marked as downloading.
+    /// The queue, with the entry marked as connecting: the dial is done and the request written,
+    /// and the response is still unread until `complete` runs.
     pub controller: Controller,
     /// The engine's handle: pass it to [[Controller.complete]].
     pub begun: bloodflow.download.Begun,
@@ -370,7 +377,7 @@ pub fn Controller.start(c: Controller, id: u64) -> Option<Started>
         url: entry.url.clone(),
         directory: entry.directory.clone(),
         filename: entry.filename.clone(),
-        status: bloodflow.ui.Status.Downloading,
+        status: bloodflow.ui.Status.Connecting,
         written: entry.written,
         expected: entry.expected,
         error: .None,
@@ -502,6 +509,19 @@ fn record(
     Finished { controller: replaced(c, at, updated), result: result }
 }
 
+/// Records the engine's answer for `id` on the queue `c`, whatever produced it.
+///
+/// The settlement [[record]] performs, exposed for a caller that ran the exchange elsewhere: the
+/// threaded pump finishes an exchange on another task, against a clone of the queue, and the
+/// answer it brings back lands here on the live queue — the rows the person added, paused or
+/// removed while the transfer ran are still there, because this records only the one entry's
+/// outcome. An answer for an entry that is gone — removed while the transfer ran — records
+/// nowhere, which is the same answer [[record]] gives a missing entry.
+pub fn Controller.settle(c: Controller, id: u64, move result: bloodflow.download.DownloadResult, at_ms: u64) -> Controller
+    needs { std.sys.Fs } {
+    record(c, id, move result, at_ms).controller
+}
+
 /// Stops a download that has not started: a queued one is simply held.
 pub fn Controller.pause(c: Controller, id: u64) -> Controller {
     let at: u64 = index_of(c, id)
@@ -628,7 +648,7 @@ pub fn Controller.counts(c: Controller) -> bloodflow.ui.Counts {
     let failed: u64 = 0u64
     for i in 0..c.entries.len() {
         let status: bloodflow.ui.Status = c.entries[i].status
-        if status is .Downloading {
+        if is_running(status) {
             downloading = downloading + 1u64
         } else if status is .Queued {
             queued = queued + 1u64
@@ -667,7 +687,7 @@ pub fn Controller.stop_all(c: Controller) -> ShutDown {
     let rebuilt: Vec<Entry> = Vec.new()
     for i in 0..c.entries.len() {
         let entry: Entry = copy_of(c.entries[i])
-        if entry.status is .Downloading {
+        if is_running(entry.status) {
             stopped = stopped + 1u64
             rebuilt.push(with_status(entry, bloodflow.ui.Status.Paused))
         } else {
@@ -692,7 +712,7 @@ pub fn Controller.shutdown(c: Controller, policy: ShutdownPolicy) -> ShutDown
     let rebuilt: Vec<Entry> = Vec.new()
     for i in 0..c.entries.len() {
         let entry: Entry = copy_of(c.entries[i])
-        if entry.status is .Downloading {
+        if is_running(entry.status) {
             stopped = stopped + 1u64
             if policy is .DiscardPartials {
                 bloodflow.disk.remove_quiet(partial_of(entry))
@@ -712,7 +732,9 @@ pub fn Controller.shutdown(c: Controller, policy: ShutdownPolicy) -> ShutDown
 
 /// What starting a resumable exchange produced: the engine's handle and the queue that says it runs.
 pub struct Resumed {
-    /// The queue, with the entry marked as downloading.
+    /// The queue, with the entry marked as resuming: the partial file and its record have been
+    /// checked and the range request written, and the response is still unread until
+    /// `complete_resumed` runs.
     pub controller: Controller,
     /// The engine's resumable handle: pass it to [[Controller.complete_resumed]].
     pub begun: bloodflow.download.ResumeBegun,
@@ -748,7 +770,7 @@ pub fn Controller.start_resumed(c: Controller, id: u64) -> Option<Resumed>
         bloodflow.wire.Limits.standard(),
         bloodflow.download.default_window(),
     )
-    let updated: Entry = with_status(entry, bloodflow.ui.Status.Downloading)
+    let updated: Entry = with_status(entry, bloodflow.ui.Status.Resuming)
     .Some(Resumed { controller: replaced(c, at, updated), begun: begun })
 }
 

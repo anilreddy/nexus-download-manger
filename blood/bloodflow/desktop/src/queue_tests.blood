@@ -241,3 +241,52 @@ test "a save creates the directory that is not there yet" {
         assert loaded.records.len() == 2u64
     }
 }
+
+test "a row caught connecting or resuming saves as downloading and restores paused" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let room: str = qf_room("bloodflow-queue-connecting")?
+        defer { let _ = (try std.sys.Fs.remove_tree(room.clone())).ok() }
+        let path: str = std.path.join(room.clone(), "queue")
+        let settings: Settings = Settings.defaults(room.clone())
+        let entries: Vec<Entry> = Vec.new()
+        entries.push(Entry {
+            id: 1u64,
+            url: "http://127.0.0.1:9/first.bin",
+            directory: room.clone(),
+            filename: "first.bin",
+            status: bloodflow.ui.Status.Connecting,
+            written: 0u64,
+            expected: .Some(896u64),
+            error: .None,
+            order: 0u64,
+            created_ms: QF_CREATED_MS,
+            completed_ms: .None,
+        })
+        entries.push(Entry {
+            id: 2u64,
+            url: "http://127.0.0.1:9/second.bin",
+            directory: room.clone(),
+            filename: "second.bin",
+            status: bloodflow.ui.Status.Resuming,
+            written: 89u64,
+            expected: .Some(896u64),
+            error: .None,
+            order: 1u64,
+            created_ms: QF_CREATED_MS,
+            completed_ms: .None,
+        })
+        let saved: Controller = Controller.restore(settings, entries)
+        qf_save(saved, path.clone())
+
+        let loaded: Loaded = QueueFile.load(path.clone())
+        assert loaded.refused == 0u64
+        assert loaded.records.len() == 2u64
+        assert loaded.records[0].state is bloodflow.storage.QueueState.Downloading
+        assert loaded.records[1].state is bloodflow.storage.QueueState.Downloading
+
+        let recovered: Recovered = QueueFile.recover(path.clone(), settings)
+        assert recovered.controller.entries[0].status is bloodflow.ui.Status.Paused
+        assert recovered.controller.entries[1].status is bloodflow.ui.Status.Paused
+        assert recovered.controller.entries[1].written == 89u64
+    }
+}

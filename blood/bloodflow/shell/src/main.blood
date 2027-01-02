@@ -35,6 +35,12 @@ priv const MAX_ARGS: u64 = 32u64;
 /// loop runs until it is told to stop" into a test that terminates.
 priv const DEFAULT_BUDGET: u64 = 64u64;
 
+/// How long the transfer loop sleeps between rounds while a download runs: a frame's worth of
+/// waiting, so progress repaints about sixty times a second while the transfer is on the wire.
+/// The sleep runs only while a transfer is active — an idle window never sleeps, it blocks in
+/// the event wait.
+priv const PUMP_WAKE_MS: i64 = 16i64;
+
 /// The window opened, the loop ran, and the window closed.
 pub const EXIT_OK: u8 = 0u8;
 
@@ -53,7 +59,7 @@ pub fn main() -> u8 {
     provide {
         std.sys.SystemStdio, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live,
         std.sys.Net.Live, std.sys.Dns.Live, bloodflow.storage.StorageSink.File,
-        bloodflow.platform.Xlib, std.Unsafe,
+        bloodflow.platform.Xlib, std.Unsafe, std.tasks.PoolTasks,
     } {
         run()
     }
@@ -70,16 +76,15 @@ pub fn main() -> u8 {
 /// The storage sink is provided here, so the controller's `start` and `complete` work from the
 /// real binary: the file the engine writes is a real file, not a promise. The download engine
 /// itself is still the plain-HTTP `begin` / `finish` the controller already calls; there is no
-/// TLS. The pump streams in windows through the chunked finish, reporting each stored window in
+/// TLS. The pump's finish streams in windows on the pump task, reporting each stored window in
 /// the event loop's live handle and asking after each whether the transfer is still wanted — a
-/// transfer is stopped from another thread through that handle, and the rows it paints carry the
-/// measured speed and estimate. The loop still blocks while a run is in flight, so no click can
-/// land mid-transfer and no frame is painted mid-transfer yet; that is the threaded pump's work,
-/// not this round's.
+/// transfer is stopped from the live window through that handle, and the rows it paints carry
+/// the measured speed and estimate. The loop wakes to repaint while a transfer runs and blocks
+/// in the event wait when none is.
 pub fn run() -> u8
     needs {
         std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Stdio,
-        bloodflow.platform.Xlib, bloodflow.storage.StorageSink, std.Unsafe,
+        bloodflow.platform.Xlib, bloodflow.storage.StorageSink, std.Unsafe, std.tasks.Tasks,
     } {
     let mode: str = argument(0u64, "smoke")
     let dark: bool = flag("--dark")
@@ -369,11 +374,20 @@ priv fn smoke(mut window: bloodflow.platform.Window, adapter: str, display: str,
 /// every event as it is handled so a driver in another process can see its own messages arrive.
 ///
 /// A resize or an expose repaints the frame at the new size: the surface has no swapchain to lose, so
-/// recovery from either is a fresh render, and the loop still blocks between events — nothing here
-/// polls, and an idle window costs an idle CPU. A click activates what it lands on; a key arrives
-/// only as a raw keycode the shell cannot translate, so it is reported and left alone rather than
-/// guessed at. After every event the queue is persisted, and the settings when they changed, so a
-/// crash between events loses no download the person queued, finished or removed.
+/// recovery from either is a fresh render. A click activates what it lands on; a key the server's keymap
+/// names is dispatched to the screen's shortcut map — `Space` starts, `P` pauses — and a key it does not
+/// name is reported and left alone rather than guessed at. After every event the queue is persisted, and
+/// the settings when they changed, so a crash between events loses no download the person queued, finished
+/// or removed.
+///
+/// A transfer runs on the pump task, not in this loop: Start begins the exchange — dials, marks the row —
+/// and the finish streams the body on another thread, reporting each window in the live handle. While it
+/// runs, this loop does not block in the event wait: it polls for queued events and sleeps a frame between
+/// rounds, presenting the frame the live handle's latest report asks for, so progress advances on screen
+/// while the transfer is on the wire and a click or a key lands mid-transfer — a pause asked for that way
+/// stops the transfer at the next window. When no transfer is running, the loop blocks in the event wait
+/// exactly as before: no timer, no polling, an idle window costs an idle CPU. The poll exists only while
+/// a transfer is active.
 priv fn serve(
     mut window: bloodflow.platform.Window,
     adapter: str,
@@ -386,7 +400,7 @@ priv fn serve(
 ) -> u8
     needs {
         std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Stdio,
-        bloodflow.platform.Xlib, bloodflow.storage.StorageSink, std.Unsafe,
+        bloodflow.platform.Xlib, bloodflow.storage.StorageSink, std.Unsafe, std.tasks.Tasks,
     } {
     let size: bloodflow.platform.Extent = window.size()
     let handle: u64 = window.handle()
@@ -406,50 +420,262 @@ priv fn serve(
 
     let handled: u64 = 0u64
     let saved: bloodflow.desktop.Settings = saved_settings.clone()
-    while !bloodflow.window.State.is_closing(screen.state) && handled < budget && window.is_open() {
-        let event: bloodflow.platform.NativeEvent = window.next()
-        let name: str = bloodflow.platform.NativeEvent.key(event)
-        std.sys.Stdio.eprintln("shell: event=${name}")
-        match event {
-            .Shown { width: _, height: _ } => {
-                Screen.signal(mut screen, bloodflow.window.Signal.Show)
-            },
-            .Resized { width: w, height: h } => {
-                Screen.signal(mut screen, bloodflow.window.Signal.Resize { width: w, height: h })
-                std.sys.Stdio.eprintln("shell: resized width=${w} height=${h}")
-            },
-            .Exposed => {
-                Screen.expose(mut screen)
-            },
-            .FocusGained => {
-                Screen.signal(mut screen, bloodflow.window.Signal.FocusGained)
-            },
-            .FocusLost => {
-                Screen.signal(mut screen, bloodflow.window.Signal.FocusLost)
-            },
-            .Clicked { x, y, button } => {
-                let stamp: u64 = bloodflow.runtime.now_ms()
-                Screen.click(mut screen, x, y, button, stamp)
-            },
-            .KeyPressed { keycode } => {
-                std.sys.Stdio.eprintln("shell: key=untranslated keycode=${keycode}")
-            },
-            .CloseRequested => {
-                Screen.signal(mut screen, bloodflow.window.Signal.CloseRequested)
-            },
-            .Destroyed => {
-                Screen.signal(mut screen, bloodflow.window.Signal.Destroyed)
-            },
-            _ => {},
+    // The handoff to the pump task: a begun exchange is linear — it owns the socket — so it
+    // cannot be moved into a fork outright, and the fork takes it from this channel instead.
+    // One slot, because the shell drives one transfer at a time: the fork takes the exchange
+    // before the loop can begin another.
+    let work: std.sync.Channel<bloodflow.desktop.PumpStarted> = std.sync.Channel.new(1u64)
+    scope {
+        let pump: Option<std.tasks.Task<Option<bloodflow.desktop.PumpFinished>, std.tasks.NoError>> = .None
+        while !bloodflow.window.State.is_closing(screen.state) && handled < budget && window.is_open() {
+            // A finished pump task settles on the live queue, and the next download is chained:
+            // the queue drains one exchange at a time, as the blocking pump drained it, only
+            // the event loop stays live between exchanges.
+            let chain: bool = false
+            if pump_finished(pump) {
+                let taken: Option<std.tasks.Task<Option<bloodflow.desktop.PumpFinished>, std.tasks.NoError>> = move pump
+                pump = .None
+                match taken {
+                    .None => {},
+                    .Some(task) => {
+                        chain = settle_task(mut screen, move task)
+                    },
+                }
+            }
+            // Begin the next download when one was asked for — a Start key — or chained by the
+            // answer that just settled, and put its finish on the pump task at once, so the
+            // body streams without blocking this loop. The begin is refused while a transfer
+            // is already running, so a second Start while one runs is a no-op rather than a
+            // second socket. The fork takes the exchange from the channel — a begun socket
+            // cannot be moved into a fork outright — and the loop hands it over in the same
+            // round, so no exchange ever waits for a later round.
+            if chain || screen.pump_requested {
+                screen.pump_requested = false
+                match Screen.begin_next(mut screen) {
+                    .None => {},
+                    .Some(started) => {
+                        let at_ms: u64 = bloodflow.runtime.now_ms()
+                        let task = fork {
+                            let received: Option<bloodflow.desktop.PumpStarted> = try {
+                                .Some(work.recv()?)
+                            } catch {
+                                std.sync.ChannelClosed { .. } => .None,
+                            }
+                            let finished: Option<bloodflow.desktop.PumpFinished> = match received {
+                                .None => .None,
+                                .Some(next) => {
+                                    let exchange: bloodflow.desktop.PumpStarted = next
+                                    .Some(bloodflow.desktop.Pump.finish(
+                                        exchange.controller, exchange.id, exchange.begun, at_ms, live,
+                                    ))
+                                },
+                            }
+                            finished
+                        }
+                        match work.send(move started) {
+                            .Ok(_) => {
+                                // The old hold is moved out first: the begin step refuses
+                                // while a transfer runs, so nothing can be held here — but the
+                                // checker cannot see that, and a task is never dropped. A stale
+                                // one, if one ever were held, is joined and settled before the
+                                // new task takes the hold, so the pump flag ends true for the
+                                // transfer running.
+                                let old_pump: Option<std.tasks.Task<Option<bloodflow.desktop.PumpFinished>, std.tasks.NoError>> = move pump
+                                match old_pump {
+                                    .None => {},
+                                    .Some(stale) => {
+                                        settle_task(mut screen, move stale)
+                                    },
+                                }
+                                pump = .Some(task)
+                                Screen.set_pump_active(mut screen, true)
+                            },
+                            .Err(error) => {
+                                // The handoff failed — the channel closed as the scope ends —
+                                // so the exchange the error carries is finished here, on this
+                                // thread, rather than dropped: the transfer still settles, as
+                                // the old loop settled it. The task that finds the channel
+                                // closed yields nothing to settle, and joining it consumes its
+                                // handle.
+                                let item: bloodflow.desktop.PumpStarted = match error {
+                                    .Full { item } => item,
+                                    .Closed { item } => item,
+                                }
+                                let done: bloodflow.desktop.PumpFinished =
+                                    bloodflow.desktop.Pump.finish(
+                                        item.controller, item.id, item.begun, at_ms, live,
+                                    )
+                                Screen.settle_pump(mut screen, move done, bloodflow.runtime.now_ms())
+                                chain = true
+                                settle_task(mut screen, move task)
+                            },
+                        }
+                    },
+                }
+            }
+            // An answer that settled changed the screen — a row is paused, completed or
+            // failed — and the loop may be about to go idle, where it blocks without
+            // presenting until the next event. Present the settled frame now, so the state
+            // the settle produced is the state on screen, not the last frame the transfer
+            // painted. A round that chained a new transfer presents again in its poll
+            // step; one duplicate frame is the cost of never showing a stale row.
+            if chain {
+                let _ = present_frame(mut screen, mut window, live)
+            }
+            // The wait itself: block when nothing is running and nothing is waiting to run,
+            // poll-and-sleep while a transfer is — a round with no event repaints from the
+            // live handle and counts against no budget, because no event was handled.
+            if pump is .Some {
+                match window.try_next() {
+                    .None => {
+                        try {
+                            std.tasks.sleep(std.time.millis(PUMP_WAKE_MS))?
+                        } catch {
+                            std.tasks.Cancelled {} => (),
+                        }
+                        let _ = present_frame(mut screen, mut window, live)
+                    },
+                    .Some(event) => {
+                        handle_event(mut screen, mut window, event, live)
+                        let _ = present_frame(mut screen, mut window, live)
+                        saved = persist(screen, settings_path, queue_path, move saved)
+                        handled = handled + 1u64
+                    },
+                }
+            } else {
+                let event: bloodflow.platform.NativeEvent = window.next()
+                handle_event(mut screen, mut window, event, live)
+                let _ = present_frame(mut screen, mut window, live)
+                saved = persist(screen, settings_path, queue_path, move saved)
+                handled = handled + 1u64
+            }
         }
-        let _ = present_frame(mut screen, mut window, live)
-        saved = persist(screen, settings_path, queue_path, move saved)
-        handled = handled + 1u64
+        // The window is closing, or the budget is spent, with a transfer still running: ask it
+        // to stop at the next window, wait for the answer, and settle it, so the queue the
+        // process leaves behind is the queue the transfer ended in rather than the one it
+        // started from.
+        let taken: Option<std.tasks.Task<Option<bloodflow.desktop.PumpFinished>, std.tasks.NoError>> = move pump
+        match taken {
+            .None => {},
+            .Some(task) => {
+                match bloodflow.desktop.PumpLive.active(live) {
+                    .None => {},
+                    .Some(id) => bloodflow.desktop.PumpLive.request_cancel(live, id),
+                }
+                let _ = settle_task(mut screen, move task)
+            },
+        }
     }
+    // The channel is empty here — every exchange it carried was taken by its task before the
+    // loop could begin another — so the drain closes it without finding anything to dispose
+    // of. A leftover, if one ever were buffered, is finished on this thread rather than
+    // dropped: a begun socket is never discarded.
+    std.sync.Channel.close_drain(move work, |move item: bloodflow.desktop.PumpStarted| -> () {
+        let done: bloodflow.desktop.PumpFinished = bloodflow.desktop.Pump.finish(
+            item.controller, item.id, item.begun, bloodflow.runtime.now_ms(), live,
+        )
+        let _ = done
+    })
+    saved = persist(screen, settings_path, queue_path, move saved)
     bloodflow.desktop.PumpLive.release(move live)
     let closing: bool = bloodflow.window.State.is_closing(screen.state)
     std.sys.Stdio.eprintln("shell: loop handled=${handled} size=${screen.width}x${screen.height} closing=${yes(closing)}")
     report_closed(mut window, handled)
+}
+
+/// Whether the pump task has published its answer, when there is one.
+///
+/// A non-blocking check, and a borrow only: the task stays in the loop's hold while this asks,
+/// so the join that consumes it happens in the caller, once, after this has said yes.
+priv fn pump_finished(pump: Option<std.tasks.Task<Option<bloodflow.desktop.PumpFinished>, std.tasks.NoError>>) -> bool {
+    match pump {
+        .None => false,
+        .Some(task) => task.is_finished(),
+    }
+}
+
+/// Joins a pump task and settles its answer on the live queue, when it has one.
+///
+/// The one place a task's answer lands: a task that yields no exchange — its channel closed
+/// before it took one — settles nothing, and the trace says so rather than silently dropping
+/// the round. Returns whether an answer settled, so the caller knows whether the next download
+/// is chained.
+priv fn settle_task(mut screen: Screen, move task: std.tasks.Task<Option<bloodflow.desktop.PumpFinished>, std.tasks.NoError>) -> bool
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    match std.tasks.Task.join_ok(move task) {
+        .None => {
+            std.sys.Stdio.eprintln("shell: pump=no exchange")
+            false
+        },
+        .Some(done) => {
+            Screen.settle_pump(mut screen, move done, bloodflow.runtime.now_ms())
+            true
+        },
+    }
+}
+
+/// One event the window delivered, acted on and reported.
+///
+/// The match is the loop's old body, factored out so the blocking wait and the transfer poll
+/// share it: a resize or an expose repaints, a click activates, a key the server's keymap names
+/// goes to the screen's shortcut map, and a close or destroy moves the window state. The frame
+/// is presented by the caller, after this returns, so a repaint follows every event in both
+/// waits.
+priv fn handle_event(
+    mut screen: Screen,
+    mut window: bloodflow.platform.Window,
+    event: bloodflow.platform.NativeEvent,
+    live: bloodflow.desktop.PumpLive,
+) needs {
+    std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Stdio,
+    bloodflow.platform.Xlib, bloodflow.storage.StorageSink,
+} {
+    let name: str = bloodflow.platform.NativeEvent.key(event)
+    std.sys.Stdio.eprintln("shell: event=${name}")
+    match event {
+        .Shown { width: _, height: _ } => {
+            let _ = Screen.signal(mut screen, bloodflow.window.Signal.Show)
+        },
+        .Resized { width: w, height: h } => {
+            let _ = Screen.signal(mut screen, bloodflow.window.Signal.Resize { width: w, height: h })
+            std.sys.Stdio.eprintln("shell: resized width=${w} height=${h}")
+        },
+        .Exposed => {
+            Screen.expose(mut screen)
+        },
+        .FocusGained => {
+            let _ = Screen.signal(mut screen, bloodflow.window.Signal.FocusGained)
+        },
+        .FocusLost => {
+            let _ = Screen.signal(mut screen, bloodflow.window.Signal.FocusLost)
+        },
+        .Clicked { x, y, button } => {
+            let stamp: u64 = bloodflow.runtime.now_ms()
+            Screen.click(mut screen, x, y, button, stamp)
+        },
+        .KeyPressed { keycode, primary, shift } => {
+            match window.key_name(keycode) {
+                .Some(key) => {
+                    let stamp: u64 = bloodflow.runtime.now_ms()
+                    let intent: bloodflow.window.Intent =
+                        Screen.key(mut screen, primary, shift, key, stamp, live)
+                    std.sys.Stdio.eprintln(
+                        "shell: key=${key} intent=${bloodflow.window.Intent.key(intent)}",
+                    )
+                },
+                .None => {
+                    std.sys.Stdio.eprintln("shell: key=untranslated keycode=${keycode}")
+                },
+            }
+        },
+        .CloseRequested => {
+            let _ = Screen.signal(mut screen, bloodflow.window.Signal.CloseRequested)
+        },
+        .Destroyed => {
+            let _ = Screen.signal(mut screen, bloodflow.window.Signal.Destroyed)
+        },
+        _ => {},
+    }
 }
 
 /// Closes the window, reports what the close released, and answers the process exit code.

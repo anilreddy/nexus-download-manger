@@ -334,7 +334,7 @@ test "a queued download is started, answered and completed as a real file" {
 
         let s: Started = lb_start(q, id)
         let running: Controller = s.controller.clone()
-        assert running.entries[0].status is .Downloading
+        assert running.entries[0].status is .Connecting
         assert Controller.running(running.clone()) == 1u64
         assert Controller.next_ready(running.clone()) == .None
 
@@ -596,7 +596,7 @@ test "a dropped transfer keeps its staging file and resumes at the byte it stopp
 
         // First leg: the server promises the whole file and delivers a tenth of it, then closes.
         let first_leg: Resumed = lb_start_resumed(q, id)
-        assert first_leg.controller.entries[0].status is .Downloading
+        assert first_leg.controller.entries[0].status is .Resuming
         let cut: str = lb_cut_response(payload[0u64..89u64].clone(), payload.len, tag.clone())
         assert lb_served_keep(listener, cut)
 
@@ -846,7 +846,7 @@ test "the pump drives queued downloads through start and complete, in queue orde
         let next: PumpStarted = lb_pump_next(two)
         assert next.id == first
         assert next.resumed
-        assert next.controller.entries[0].status is .Downloading
+        assert next.controller.entries[0].status is .Resuming
         assert Controller.running(next.controller) == 1u64
         assert lb_served_keep(listener, lb_body_response(payload.clone()))
         let done: PumpFinished = lb_pump_finish(next, live)
@@ -961,7 +961,7 @@ test "the pump takes the resumed path for every download, fresh or continued" {
         // would abort the staging file instead and leave no record — which is why the pump
         // takes the resumed pair for every attempt, fresh or not.
         let leg: Resumed = lb_start_resumed(q, id)
-        assert leg.controller.entries[0].status is .Downloading
+        assert leg.controller.entries[0].status is .Resuming
         let cut: str = lb_cut_response(payload[0u64..89u64].clone(), payload.len, tag.clone())
         assert lb_served_keep(listener, cut)
         let first: Finished =
@@ -1364,6 +1364,97 @@ test "a pause mid-transfer through the pump checkpoints the partial and a resume
         }
         std.sync.Channel.release(move port_out)
         assert lb_holds(room.clone(), "payload.bin", payload)?
+    }
+}
+
+test "the finish runs on a pump task while the caller polls live progress and pauses it" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Live,
+        std.sys.Clock.Live, bloodflow.storage.StorageSink.File, std.tasks.PoolTasks,
+    } {
+        let room: str = lb_room("bloodflow-pump-threaded")?
+        defer { let _ = (try std.sys.Fs.remove_tree(room.clone())).ok() }
+        let payload: str = lb_payload_of(20_000u64)
+        let head: str = lb_head_for(20_000u64)
+        let response: str = "${head}${payload}"
+        let split_at: u64 = head.len + 8192u64
+        let live: PumpLive = lb_live()
+        defer { PumpLive.release(move live) }
+        let port_out: std.sync.Channel<u64> = std.sync.Channel.new(1u64)
+        // The handoff the shell uses: the begun exchange cannot be moved into a fork
+        // outright, so it travels on a channel the pump task reads from.
+        let work: std.sync.Channel<PumpStarted> = std.sync.Channel.new(1u64)
+        scope {
+            let server = fork { lb_serve_slow(port_out, response, split_at, 1_000u64) }
+            let port: u16 = lb_port(port_out)
+            let opened: Controller = Controller.open(Settings.defaults(room.clone()))
+            let .Queued { id, controller: q } =
+                Controller.add(opened, lb_url(port, "/payload.bin"), LB_CREATED_MS) else {
+                assert false
+            }
+            let started: PumpStarted = lb_pump_next(q)
+            // The finish streams on the pump task; this thread stays free, as the shell's
+            // event loop stays free while its pump task streams.
+            let pump_task = fork {
+                let received: Option<PumpStarted> = try {
+                    .Some(work.recv()?)
+                } catch {
+                    std.sync.ChannelClosed { .. } => .None,
+                }
+                let finished: Option<PumpFinished> = match received {
+                    .None => .None,
+                    .Some(next) => {
+                        let exchange: PumpStarted = next
+                        .Some(lb_pump_finish(exchange, live))
+                    },
+                }
+                finished
+            }
+            match work.send(move started) {
+                .Ok { .. } => {},
+                .Err(error) => {
+                    // Unreachable: the receiver fork is alive and the channel is empty — but
+                    // the exchange is never dropped, so a failed handoff is finished here,
+                    // as the shell finishes it, and the test fails loudly instead.
+                    let item: PumpStarted = match error {
+                        .Full { item } => item,
+                        .Closed { item } => item,
+                    }
+                    let done: PumpFinished = lb_pump_finish(item, live)
+                    let _ = done
+                    assert false
+                },
+            }
+            // The caller polls the live handle while the transfer is blocked on the second
+            // half: the first 8 KiB window is stored and read from this thread, before any
+            // pause is asked for. The poll runs until the window settles: the head shares
+            // the first socket read with the body, so an early read can catch the window
+            // one short read short of its full 8 KiB.
+            let seen: u64 = 0u64
+            let spins: u64 = 0u64
+            while seen != 8192u64 && spins < 10_000_000u64 {
+                match PumpLive.progress(live, id) {
+                    .Some(p) => seen = p.written,
+                    .None => spins = spins + 1u64,
+                }
+            }
+            assert seen == 8192u64
+            PumpLive.request_pause(live, id)
+            let .Some(done) = std.tasks.Task.join_ok(move pump_task) else { assert false }
+            assert std.tasks.Task.join_ok(move server)
+            assert done.result.outcome is .Paused
+            assert done.controller.entries[0].status is .Paused
+            assert done.controller.entries[0].error is .None
+            assert done.result.progress.written > 0u64
+            assert done.result.progress.written < 20_000u64
+            assert lb_exists(room.clone(), "payload.bin.bloodflow-part")
+            assert lb_exists(room.clone(), bloodflow.download.record_name("payload.bin"))
+        }
+        std.sync.Channel.close_drain(move work, |move item: PumpStarted| -> () {
+            let done: PumpFinished = lb_pump_finish(item, live)
+            let _ = done
+        })
+        std.sync.Channel.release(move port_out)
     }
 }
 

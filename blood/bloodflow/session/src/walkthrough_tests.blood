@@ -12,7 +12,7 @@ test "the conformance program walks one download from create to shutdown" {
             assert code == EXIT_OK
             assert text.contains("provider=bloodflow.memory/phase-1 contract=0.1 http=true https=false")
             assert text.contains("step=create applied state=created revision=1")
-            assert text.contains("step=start applied state=running")
+            assert text.contains("step=start applied state=connecting")
             assert text.contains("step=progress applied state=running")
             assert text.contains("step=complete applied state=completed")
             assert text.contains("shutdown settleable=1 accepting=true")

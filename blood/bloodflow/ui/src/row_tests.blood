@@ -246,3 +246,44 @@ test "every status is drawn with a role, and the two loud ones are not the same 
     assert moving.r > moving.g
     assert finished.g > finished.r
 }
+
+test "a connecting or resuming row reads as in flight, not finished" {
+    assert Status.label(Status.Connecting) == "Connecting"
+    assert Status.label(Status.Resuming) == "Resuming"
+    assert Status.key(Status.Connecting) == "connecting"
+    assert Status.key(Status.Resuming) == "resuming"
+    assert !Status.is_terminal(Status.Connecting)
+    assert !Status.is_terminal(Status.Resuming)
+    assert Status.role(Status.Connecting) is Role.Accent
+    assert Status.role(Status.Resuming) is Role.Accent
+    assert Status.section(Status.Connecting) is .Downloading
+    assert Status.section(Status.Resuming) is .Downloading
+    assert Status.rank(Status.Connecting) == Status.rank(Status.Downloading)
+    assert Status.rank(Status.Resuming) == Status.rank(Status.Downloading)
+    let connecting: Row = Row {
+        id: 9u64,
+        name: "dial.bin",
+        source: "example.org",
+        size: .Some(1000u64),
+        status: Status.Connecting,
+        written: 0u64,
+        speed: .None,
+        order: 9u64,
+    }
+    let actions: Vec<Action> = Row.actions(connecting)
+    assert actions.len() == 3u64
+    assert actions[0] is .Pause
+    let resuming: Row = Row {
+        id: 10u64,
+        name: "again.bin",
+        source: "example.org",
+        size: .Some(1000u64),
+        status: Status.Resuming,
+        written: 400u64,
+        speed: .None,
+        order: 10u64,
+    }
+    let resumed: Vec<Action> = Row.actions(resuming)
+    assert resumed.len() == 3u64
+    assert resumed[0] is .Pause
+}

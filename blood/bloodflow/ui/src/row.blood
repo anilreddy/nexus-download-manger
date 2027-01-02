@@ -12,6 +12,10 @@ namespace bloodflow.ui;
 pub enum Status {
     /// Moving right now.
     Downloading,
+    /// Dialling and writing the request; no byte has flowed yet.
+    Connecting,
+    /// Checking the partial file and its record before continuing.
+    Resuming,
     /// Waiting for its turn.
     Queued,
     /// Stopped and resumable.
@@ -26,6 +30,8 @@ pub enum Status {
 pub fn Status.label(s: Status) -> str {
     match s {
         .Downloading => "Downloading",
+        .Connecting => "Connecting",
+        .Resuming => "Resuming",
         .Queued => "Queued",
         .Paused => "Paused",
         .Completed => "Completed",
@@ -37,6 +43,8 @@ pub fn Status.label(s: Status) -> str {
 pub fn Status.key(s: Status) -> str {
     match s {
         .Downloading => "downloading",
+        .Connecting => "connecting",
+        .Resuming => "resuming",
         .Queued => "queued",
         .Paused => "paused",
         .Completed => "completed",
@@ -50,6 +58,8 @@ pub fn Status.is_terminal(s: Status) -> bool {
         .Completed => true,
         .Failed => true,
         .Downloading => false,
+        .Connecting => false,
+        .Resuming => false,
         .Queued => false,
         .Paused => false,
     }
@@ -65,6 +75,8 @@ pub fn Status.is_terminal(s: Status) -> bool {
 pub fn Status.role(s: Status) -> Role {
     match s {
         .Downloading => Role.Accent,
+        .Connecting => Role.Accent,
+        .Resuming => Role.Accent,
         .Queued => Role.TextSecondary,
         .Paused => Role.Warning,
         .Completed => Role.Success,
@@ -76,6 +88,8 @@ pub fn Status.role(s: Status) -> Role {
 pub fn Status.section(s: Status) -> Section {
     match s {
         .Downloading => Section.Downloading,
+        .Connecting => Section.Downloading,
+        .Resuming => Section.Downloading,
         .Queued => Section.Queued,
         .Paused => Section.Paused,
         .Completed => Section.Completed,
@@ -88,6 +102,8 @@ pub fn Status.rank(s: Status) -> u64 {
     match s {
         .Failed => 0u64,
         .Downloading => 1u64,
+        .Connecting => 1u64,
+        .Resuming => 1u64,
         .Paused => 2u64,
         .Queued => 3u64,
         .Completed => 4u64,
@@ -267,6 +283,16 @@ pub fn Row.actions(r: Row) -> Vec<Action> {
             menu.push(Action.Remove)
         }
         .Downloading => {
+            menu.push(Action.Pause)
+            menu.push(Action.CopyLink)
+            menu.push(Action.Remove)
+        }
+        .Connecting => {
+            menu.push(Action.Pause)
+            menu.push(Action.CopyLink)
+            menu.push(Action.Remove)
+        }
+        .Resuming => {
             menu.push(Action.Pause)
             menu.push(Action.CopyLink)
             menu.push(Action.Remove)
