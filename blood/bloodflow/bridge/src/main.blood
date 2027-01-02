@@ -83,7 +83,7 @@ pub fn run_token() -> u8 needs { std.sys.Stdio, std.sys.Random } {
     std.sys.Stdio.eprintln("bridge: pairing token on stdout; treat it as a secret and do not paste it into a ticket")
     let bytes: std.bytes.Bytes = std.bytes.Bytes.from_vec(std.bytes.of_str(minted))
     let _written: bool = try {
-        std.sys.Stdio.write_out(bytes.view_of())
+        std.sys.Stdio.write_out(bytes.view_of())?
         true
     } catch {
         std.sys.IoError { .. } => false

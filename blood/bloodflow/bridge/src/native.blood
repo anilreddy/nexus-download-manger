@@ -107,7 +107,7 @@ pub fn serve_native(move d: Daemon, budget: u64) -> Daemon
                     .Some(frame) => {
                         let bytes: std.bytes.Bytes = encode(render_envelope(frame))
                         let sent: bool = try {
-                            std.sys.Stdio.write_out(bytes.view_of())
+                            std.sys.Stdio.write_out(bytes.view_of())?
                             true
                         } catch {
                             std.sys.IoError { .. } => false,
