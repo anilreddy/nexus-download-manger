@@ -616,7 +616,7 @@ priv fn Screen.submit_dialog(mut s: Screen, at_ms: u64) needs { std.sys.Fs } {
 /// live handle: a Start drives the queue through the pump under it, and a Pause or Cancel on a
 /// running download asks the transfer to stop through it.
 pub fn Screen.key(mut s: Screen, primary: bool, shift: bool, key: str, at_ms: u64, live: bloodflow.desktop.PumpLive) -> bloodflow.window.Intent
-    needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, bloodflow.storage.StorageSink } {
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net } {
     let event: bloodflow.window.Event = bloodflow.window.Event.Key {
         primary: primary,
         shift: shift,
@@ -648,7 +648,7 @@ pub fn Screen.key(mut s: Screen, primary: bool, shift: bool, key: str, at_ms: u6
 
 /// A translated key, after the focus gate and Tab have had their say.
 priv fn Screen.dispatch_key(mut s: Screen, primary: bool, shift: bool, key: str, at_ms: u64, live: bloodflow.desktop.PumpLive)
-    needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, bloodflow.storage.StorageSink } {
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net } {
     if s.focus is .Dialog {
         if key == "Escape" {
             Screen.close_dialog(mut s)
@@ -783,7 +783,7 @@ pub fn Screen.set_pump_active(mut s: Screen, active: bool) {
 /// not exist here, so it stays a no-op rather than a fake. Everything else acts on the queue,
 /// and the badges are refreshed after any change.
 priv fn Screen.apply_command(mut s: Screen, c: bloodflow.desktop.Command, at_ms: u64, live: bloodflow.desktop.PumpLive)
-    needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, bloodflow.storage.StorageSink } {
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net } {
     match c {
         .Add => {
             s.dialog = true

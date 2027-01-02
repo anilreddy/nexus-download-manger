@@ -531,7 +531,7 @@ priv fn serve(
                         try {
                             std.tasks.sleep(std.time.millis(PUMP_WAKE_MS))?
                         } catch {
-                            std.tasks.Cancelled {} => (),
+                            std.tasks.Cancelled {} => std.sys.Stdio.eprintln("shell: sleep=cancelled"),
                         }
                         let _ = present_frame(mut screen, mut window, live)
                     },
