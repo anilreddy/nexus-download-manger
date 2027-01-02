@@ -341,11 +341,6 @@ pub fn status_for(e: HttpError) -> Status {
     }
 }
 
-/// The `Reply` an answer is written as.
-pub fn Answer.reply(a: Answer) -> Reply {
-    Reply { status: a.status, body: render_envelope(a.frame) }
-}
-
 /// Serves connections until `budget` of them have been answered, or forever when `budget` is zero.
 ///
 /// The listener is closed on every path, including the failing one, so a daemon that could not bind or

@@ -277,7 +277,7 @@ priv fn clean(raw: [u8], from: u64, to: u64) -> str fails { HttpError } {
 
 /// `raw[from..to]` as UTF-8 text, which is what a body is: JSON text may name a file in any script,
 /// so only UTF-8 validity is checked here and the control-byte rule stays with the request line.
-priv fn text(raw: [u8], from: u64, to: u64) -> str fails { HttpError } {
+priv fn slice_text(raw: [u8], from: u64, to: u64) -> str fails { HttpError } {
     try {
         std.text.from_utf8_slice(raw[from..to])?
     } catch {
@@ -306,7 +306,7 @@ pub fn parse(raw: [u8], head: u64, body_len: u64) -> Request fails { HttpError }
     let body: str = if body_len == 0u64 {
         ""
     } else {
-        try { text(raw, head, head + body_len)? }
+        try { slice_text(raw, head, head + body_len)? }
     }
     Request { method: method, path: path, body: body, bearer: bearer }
 }
