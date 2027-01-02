@@ -27,10 +27,9 @@ with no browser engine in the middle.</p>
 gated on verified transfers and real platform packages — see the
 [release plan](blood/docs/bloodflow-release-plan.md).
 
-<img src="blood/docs/assets/bloodflow-ui.png" alt="The BloodFlow window on Linux: sidebar, download list and toolbar" width="1180">
+<img src="blood/docs/assets/bloodflow-ui.png" alt="Concept preview of the BloodFlow window: sidebar, download list and flow telemetry" width="1180">
 
-<p><em>The BloodFlow window on Linux (X11), showing the download list empty state. Text is drawn as
-placeholder bars until a font engine lands.</em></p>
+<p><em>Concept preview — a design mockup of where the interface is headed, not a screenshot of the current build.</em></p>
 
 </div>
 
