@@ -20,7 +20,7 @@ pub const TOKEN_HEX: u64 = 48u64;
 pub const HINT_CHARS: u64 = 4u64;
 
 /// A fresh token's text, lowercase hex.
-pub fn mint_token() -> str fails { std.os.Errno } needs { std.sys.Random } {
+pub fn mint_token() -> str needs { std.sys.Random } fails { std.os.Errno } {
     let raw: Vec<u8> = std.sys.Random.bytes(TOKEN_BYTES)?
     let out: str = std.text.with_capacity(TOKEN_HEX)
     let i: u64 = 0u64

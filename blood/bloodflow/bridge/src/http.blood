@@ -158,6 +158,15 @@ priv fn word_at(raw: [u8], at: u64, to: u64, name: str) -> bool {
     true
 }
 
+/// The first offset at or after `from` that is not a space.
+priv fn skip_spaces(raw: [u8], from: u64, head: u64) -> u64 {
+    let i: u64 = from
+    while i < head && raw[i] == 32u8 {
+        i = i + 1u64
+    }
+    i
+}
+
 /// The offset of the `\r` or `\n` that ends the line starting at `from`.
 priv fn line_end(raw: [u8], from: u64, head: u64) -> u64 {
     let i: u64 = from
@@ -208,10 +217,8 @@ pub fn header_span(raw: [u8], head: u64, name: str) -> Option<Span> fails { Http
     while i < head {
         let line_start: bool = i == 0u64 || raw[i - 1u64] == 10u8
         if line_start && word_at(raw, i, head, name) {
-            let mut from: u64 = i + name.len
-            while from < head && raw[from] == 32u8 {
-                from = from + 1u64
-            }
+            let from_at: u64 = i + name.len
+            let from: u64 = skip_spaces(raw, from_at, head)
             let to: u64 = line_end(raw, from, head)
             match found {
                 .Some(_) => fail HttpError.Malformed { detail: "a header given twice" },
@@ -308,7 +315,8 @@ pub fn parse(raw: [u8], head: u64, body_len: u64) -> Request fails { HttpError }
 ///
 /// A body longer than `max_body` is refused as soon as the head names it, so a hostile
 /// `Content-Length` costs one header parse rather than an allocation.
-pub fn read_request(fd: std.os.Fd, max_body: u64) -> Request fails { HttpError } needs { std.sys.Net } {
+pub fn read_request(fd: std.os.Fd, max_body: u64) -> Request
+    needs { std.sys.Net } fails { HttpError } {
     let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MAX_HEAD)
     let head: u64 = 0u64
     let known: bool = false

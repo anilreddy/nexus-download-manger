@@ -352,8 +352,8 @@ pub fn Answer.reply(a: Answer) -> Reply {
 /// could not accept leaves no descriptor behind. Each connection is answered and closed before the
 /// next is accepted: one request at a time is a limit this phase is happy to have, because a bridge
 /// that two tabs can saturate is a bridge whose bounds are not real.
-pub fn serve(move d: Daemon, budget: u64) -> Daemon fails { std.sys.IoError }
-    needs { std.sys.Net, std.sys.Stdio } {
+pub fn serve(move d: Daemon, budget: u64) -> Daemon
+    needs { std.sys.Net, std.sys.Stdio } fails { std.sys.IoError } {
     let listener: std.os.Fd = std.sys.Net.listen(
         std.sys.SocketAddr.localhost(d.port), std.sys.ListenOptions { backlog: 32 },
     )?
