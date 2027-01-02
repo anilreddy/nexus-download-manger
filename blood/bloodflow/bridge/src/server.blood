@@ -138,7 +138,7 @@ pub fn Daemon.bounded(token: str, version: str, port: u16, limit: u64) -> Daemon
 pub fn Daemon.retokened(d: Daemon, token: str) -> Daemon {
     Daemon {
         queue: Queue.duplicate(d.queue),
-        token: token,
+        token: token.clone(),
         version: d.version.clone(),
         port: d.port,
         served: d.served + 1u64,

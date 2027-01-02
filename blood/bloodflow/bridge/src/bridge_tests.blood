@@ -22,7 +22,7 @@ priv fn bytes_of(text: str) -> std.bytes.Bytes {
 
 /// One whole request, built the way a client builds it.
 priv fn request_to(path: str, body: str, bearer: str) -> Request {
-    Request { method: "POST", path: path, body: body, bearer: bearer }
+    Request { method: "POST", path: path.clone(), body: body.clone(), bearer: bearer.clone() }
 }
 
 /// An `enqueue` body naming one batch and one item.
