@@ -89,11 +89,14 @@ pub fn encode(payload: str) -> std.bytes.Bytes {
 }
 
 /// The length a frame's header announces, or 0 when there are not yet four bytes.
-pub fn announced(r: Reader) -> u64 {
-    if std.bytes.Bytes.len(r.buf) < HEADER {
+///
+/// The buffer is a read borrow rather than a whole reader: a caller that is about to read more from the
+/// stream still needs its buffer, and moving it into a temporary reader would take it away.
+pub fn announced(buf: std.bytes.Bytes) -> u64 {
+    if std.bytes.Bytes.len(buf) < HEADER {
         return 0u64
     }
-    let raw: [u8] = std.bytes.Bytes.view_of(r.buf)
+    let raw: [u8] = std.bytes.Bytes.view_of(buf)
     raw[0u64].to_u64() | (raw[1u64].to_u64() << 8u64) | (raw[2u64].to_u64() << 16u64)
         | (raw[3u64].to_u64() << 24u64)
 }
@@ -133,7 +136,7 @@ pub fn Reader.next(move r: Reader) -> Pull needs { std.sys.Stdio } {
             }
         }
     }
-    let length: u64 = announced(Reader { buf: buf, max: max })
+    let length: u64 = announced(buf)
     if length > max {
         return Pull.Failed {
             error: FrameError.TooLarge { announced: length },
@@ -190,7 +193,7 @@ pub fn split(move r: Reader) -> Pull {
             rest: std.bytes.Bytes.new(),
         }
     }
-    let length: u64 = announced(r)
+    let length: u64 = announced(r.buf)
     if length > r.max {
         return Pull.Failed {
             error: FrameError.TooLarge { announced: length },
@@ -208,7 +211,12 @@ pub fn split(move r: Reader) -> Pull {
     std.bytes.Bytes.push_bytes(mut payload_bytes, std.bytes.Bytes.view_range(r.buf, HEADER, want))
     let rest: std.bytes.Bytes = std.bytes.Bytes.with_capacity(std.bytes.Bytes.len(r.buf) - want)
     std.bytes.Bytes.push_bytes(mut rest, std.bytes.Bytes.view_range(r.buf, want, std.bytes.Bytes.len(r.buf)))
-    match std.bytes.Bytes.to_str(payload_bytes) {
+    let decoded: std.Result<str, std.Malformed> = try {
+        std.Result.Ok { value: std.bytes.Bytes.to_str(payload_bytes)? }
+    } catch {
+        bad => std.Result.Err { error: bad },
+    }
+    match decoded {
         .Ok { value } => Pull.Frame { payload: value, rest: rest },
         .Err { .. } => Pull.Failed { error: FrameError.NotText, rest: rest },
     }

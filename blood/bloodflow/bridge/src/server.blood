@@ -80,7 +80,7 @@ pub fn parse_port(text: str) -> Option<u16> {
 ///
 /// The native messaging loop uses the frame and ignores the status, because a pipe has no status
 /// line; keeping both in one value is what stops the two transports from drifting apart.
-@derive(std.Eq, Show)
+@derive(Show)
 pub struct Answer {
     pub status: Status,
     pub frame: Envelope,
@@ -116,7 +116,7 @@ pub struct Daemon {
 pub fn Daemon.new(token: str, version: str, port: u16) -> Daemon {
     Daemon {
         queue: Queue.empty(),
-        token: token,
+        token: token.clone(),
         version: version,
         port: port,
         served: 0u64,
@@ -127,7 +127,7 @@ pub fn Daemon.new(token: str, version: str, port: u16) -> Daemon {
 pub fn Daemon.bounded(token: str, version: str, port: u16, limit: u64) -> Daemon {
     Daemon {
         queue: Queue.bounded(limit),
-        token: token,
+        token: token.clone(),
         version: version,
         port: port,
         served: 0u64,
@@ -137,7 +137,7 @@ pub fn Daemon.bounded(token: str, version: str, port: u16, limit: u64) -> Daemon
 /// `d` with `e` as its token and one more answer counted.
 pub fn Daemon.retokened(d: Daemon, token: str) -> Daemon {
     Daemon {
-        queue: d.queue,
+        queue: Queue.copy(d.queue),
         token: token,
         version: d.version.clone(),
         port: d.port,
@@ -148,7 +148,7 @@ pub fn Daemon.retokened(d: Daemon, token: str) -> Daemon {
 /// `d` with a different queue, which is how an accepted batch is carried forward.
 pub fn Daemon.with_queue(d: Daemon, queue: Queue) -> Daemon {
     Daemon {
-        queue: queue,
+        queue: Queue.copy(queue),
         token: d.token.clone(),
         version: d.version.clone(),
         port: d.port,
@@ -159,7 +159,7 @@ pub fn Daemon.with_queue(d: Daemon, queue: Queue) -> Daemon {
 /// `d` with one more answer counted, everything else unchanged.
 pub fn Daemon.counted(d: Daemon) -> Daemon {
     Daemon {
-        queue: d.queue,
+        queue: Queue.copy(d.queue),
         token: d.token.clone(),
         version: d.version.clone(),
         port: d.port,

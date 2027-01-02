@@ -233,8 +233,9 @@ pub fn header_span(raw: [u8], head: u64, name: str) -> Option<Span> fails { Http
 
 /// The `Content-Length` in the head `raw[0..head]`, or 0 when the request named none.
 pub fn content_length(raw: [u8], head: u64) -> u64 fails { HttpError } {
-    match header_span(raw, head, "content-length:") {
-        .Some(span) => try { digits(raw, span.from, span.to)? },
+    let span: Option<Span> = header_span(raw, head, "content-length:")?
+    match span {
+        .Some(found) => digits(raw, found.from, found.to)?,
         .None => 0u64,
     }
 }
@@ -244,12 +245,13 @@ pub fn content_length(raw: [u8], head: u64) -> u64 fails { HttpError } {
 /// A scheme this daemon does not know is empty rather than an error: the request is then answered
 /// `unauthenticated`, which is the same answer a wrong token gets and says nothing about why.
 pub fn bearer_of(raw: [u8], head: u64) -> str fails { HttpError } {
-    match header_span(raw, head, "authorization:") {
-        .Some(span) => {
-            if !word_at(raw, span.from, span.to, "bearer ") || span.from + 7u64 >= span.to {
+    let span: Option<Span> = header_span(raw, head, "authorization:")?
+    match span {
+        .Some(found) => {
+            if !word_at(raw, found.from, found.to, "bearer ") || found.from + 7u64 >= found.to {
                 return ""
             }
-            try { clean(raw, span.from + 7u64, span.to)? }
+            clean(raw, found.from + 7u64, found.to)?
         }
         .None => "",
     }
@@ -300,13 +302,13 @@ pub fn parse(raw: [u8], head: u64, body_len: u64) -> Request fails { HttpError }
         fail HttpError.Malformed { detail: "a request line with no method" }
     }
     let second: u64 = std.bytes.find_byte(raw, first + 1u64, stop, 32u8)
-    let method: str = try { clean(raw, 0u64, first)? }
-    let path: str = try { clean(raw, first + 1u64, second)? }
-    let bearer: str = try { bearer_of(raw, head)? }
+    let method: str = clean(raw, 0u64, first)?
+    let path: str = clean(raw, first + 1u64, second)?
+    let bearer: str = bearer_of(raw, head)?
     let body: str = if body_len == 0u64 {
         ""
     } else {
-        try { slice_text(raw, head, head + body_len)? }
+        slice_text(raw, head, head + body_len)?
     }
     Request { method: method, path: path, body: body, bearer: bearer }
 }
@@ -339,7 +341,7 @@ pub fn read_request(fd: std.os.Fd, max_body: u64) -> Request
             .None => {}
         }
     }
-    let announced: u64 = try { content_length(std.bytes.Bytes.view_of(buf), head)? }
+    let announced: u64 = content_length(std.bytes.Bytes.view_of(buf), head)?
     if announced > max_body {
         fail HttpError.BodyTooLarge { announced: announced }
     }

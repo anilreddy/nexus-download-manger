@@ -165,7 +165,7 @@ pub fn render_envelope(e: Envelope) -> str {
 /// An error frame, ready to send: the code and the message a client can act on.
 pub fn error_envelope(id: str, e: BridgeError) -> Envelope {
     Envelope {
-        id: id,
+        id: id.clone(),
         kind: "error",
         code: BridgeError.code(e),
         message: BridgeError.message(e),
@@ -176,22 +176,22 @@ pub fn error_envelope(id: str, e: BridgeError) -> Envelope {
 /// paired.
 pub fn hello_envelope(id: str, daemon: str, version: str, paired: bool) -> Envelope {
     Envelope {
-        id: id,
+        id: id.clone(),
         kind: "hello",
-        daemon: daemon,
-        version: version,
+        daemon: daemon.clone(),
+        version: version.clone(),
         protocol: PROTOCOL_VERSION,
-        paired: paired,
+        paired: .Some(paired),
     }
 }
 
 /// A status push: what the popup's sparkline and the flow list are drawn from.
 pub fn status_envelope(id: str, speed: u64, queued: u64) -> Envelope {
     Envelope {
-        id: id,
+        id: id.clone(),
         kind: "status",
-        speed: speed,
-        queued: queued,
+        speed: .Some(speed),
+        queued: .Some(queued),
     }
 }
 
@@ -228,11 +228,11 @@ pub fn validate_items(move items: Option<Vec<Item>>) -> Vec<Item> fails { Bridge
 pub fn accepted_envelope(id: str, batch: str, accepted: u64, rejected: u64, move rejections: Vec<Rejection>) -> Envelope {
     let detail: Option<Vec<Rejection>> = if rejections.len() == 0u64 { .None } else { .Some(rejections) }
     Envelope {
-        id: id,
+        id: id.clone(),
         kind: "accepted",
-        batch: batch,
-        accepted: accepted,
-        rejected: rejected,
+        batch: batch.clone(),
+        accepted: .Some(accepted),
+        rejected: .Some(rejected),
         rejections: detail,
     }
 }
