@@ -54,6 +54,8 @@ Package {
                 "XSetInputFocus",
                 "XSendEvent",
                 "XNextEvent",
+                "XPending",
+                "XKeycodeToKeysym",
                 "XSync",
                 "XFlush",
                 "XDestroyWindow",

@@ -127,7 +127,7 @@ pub enum FetchError {
     InvalidUrl { detail: str },
     /// A scheme this workspace does not speak.
     UnsupportedScheme { scheme: str },
-    /// An `https` URL: parsed and refused, because no verified TLS stack exists at 0.0.30.
+    /// An `https` URL: parsed and refused, because 0.0.30 supplies no TLS this project may safely integrate.
     TlsUnavailable { host: str },
     /// The file name the destination or the URL would give the file is not a plain leaf.
     UnsafeFilename { name: str },
@@ -255,7 +255,7 @@ pub fn FetchError.text(e: FetchError) -> str {
         ),
         .TlsUnavailable { host } => two(
             "tls_unavailable",
-            "no verified TLS stack exists at 0.0.30, so https is refused for ",
+            "0.0.30 supplies no TLS this project may safely integrate, so https is refused for ",
             host.clone(),
         ),
         .UnsafeFilename { name } => two(

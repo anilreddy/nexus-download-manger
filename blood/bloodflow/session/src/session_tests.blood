@@ -181,7 +181,7 @@ test "the fixture drives one download through the session" {
 
             let started = session.start_download(task_id)
             assert started.outcome is .Applied
-            assert started.state is .Running
+            assert started.state is .Connecting
             assert bloodflow.engine.MemoryControl.worker_count(task_id) == 1u64
 
             let halfway = bloodflow.engine.MemoryControl.advance(task_id, 512u64)
@@ -194,7 +194,7 @@ test "the fixture drives one download through the session" {
             assert paused.state is .Paused
             assert bloodflow.engine.MemoryControl.worker_count(task_id) == 0u64
             let resumed = session.resume_download(task_id)
-            assert resumed.state is .Running
+            assert resumed.state is .Resuming
 
             let report = session.stop_with_engine()
             assert report.is_complete()

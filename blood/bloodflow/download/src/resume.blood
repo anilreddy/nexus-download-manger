@@ -65,6 +65,15 @@ pub enum ResumeBegun {
     Refused { url: str, error: FetchError },
 }
 
+/// Whether `begin_resume` produced a live exchange rather than a refusal: the request is on the
+/// wire and the response is still unread.
+pub fn ResumeBegun.is_ready(begun: ResumeBegun) -> bool {
+    match begun {
+        .Ready { .. } => true,
+        .Refused { .. } => false,
+    }
+}
+
 /// Validates, inspects the partial file and its record, then dials and writes the request.
 ///
 /// The partial file is the authority on how many bytes exist; the record is the authority on what they

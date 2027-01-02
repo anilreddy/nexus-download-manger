@@ -92,11 +92,13 @@ The code is written against these, and the three OS jobs of `blood-ci.yml` run t
   `package.lock`, no GPU — and the Win32 and Cocoa adapters do not exist on disk, so the shell
   builds on all three CI platforms but opens a window only on Linux. `bloodflow.ui` still holds
   the design system and the state model, and draws nothing (Phase 2.41, `phase2-desktop-ui.md`).
-- **No live keyboard input.** The X11 adapter reports keys only as raw keycodes, with no key name
-  and no modifier state, so the implemented and tested keyboard dispatch (`Screen.key`: focus
-  order, typing, all thirteen shortcuts) has no production caller yet. The shell reports each key
-  as `shell: key=untranslated keycode=N` rather than guessing at it. Keysym translation is the
-  missing platform piece.
+- **Live keyboard input, for the shortcuts only.** The X11 adapter translates a keycode through
+  the server's keymap (`XKeycodeToKeysym`), so the implemented and tested keyboard dispatch
+  (`Screen.key`: focus order, all thirteen shortcuts) has a production caller: the shell
+  dispatches a named key and reports it as `shell: key=Space intent=key`, and a key the shortcut
+  map does not bind is still reported as `shell: key=untranslated keycode=N` rather than guessed
+  at. Typing a URL into the dialog is still untranslated — the shortcut names are the only ones
+  the map binds — and the renderer does not yet draw the dialog's typed URL or its refusal.
 - **No live hover or press.** The platform delivers no pointer-motion, button-release or wheel
   events, so `Screen.hover` — implemented and tested — has no production caller yet, and a click
   activates in one step. Hover and press visuals are computed and tested, and stay off live.
@@ -105,11 +107,14 @@ The code is written against these, and the three OS jobs of `blood-ci.yml` run t
   Remove / Retry work, the queue persists and recovers paused, and settings load and save.
   Live in-transfer progress and mid-transfer cancel and pause are real through the pump's
   chunked finish — each stored window is reported in the live handle, and a cancel or pause
-  asked through it stops the transfer at the next window — but the live window cannot show
-  or act on them mid-transfer yet: the shell drives the pump from its event loop, a run
-  blocks that loop until the transfer answers, and keys still arrive untranslated. Open is
-  still a no-op — no platform file-open exists — and the renderer does not yet draw the
-  dialog's typed URL or its refusal. The context menu's items are not bound to commands yet,
+  asked through it stops the transfer at the next window — and the live window now shows and
+  acts on them mid-transfer: the finish streams on a pump task while the event loop wakes
+  every 16 ms to repaint from the live handle, so progress advances on screen while the
+  transfer is on the wire and a key or a click lands mid-transfer. Two gaps remain in that
+  shape: the begin — the dial that marks the row — still runs on the main thread, so a slow
+  connect briefly blocks the loop, and shutting the window down while a transfer is stalled
+  on a dead socket read waits for that read to answer before the join returns. Open is
+  still a no-op — no platform file-open exists. The context menu's items are not bound to commands yet,
   and there is no Torrents section in the section model.
 - **No WCAG claim.** Legibility is checked as Rec. 601 luma separation, not as a contrast ratio: the
   ratio needs the sRGB curve raised to 2.4, and this workspace has no floating point. The floors are

@@ -11,7 +11,7 @@ test "terminal and active states are disjoint" {
         assert !state.is_terminal()
         assert state.is_settled()
     }
-    for state in [State.Initializing, State.Running, State.Pausing, State.Cancelling] {
+    for state in [State.Connecting, State.Initializing, State.Resuming, State.Running, State.Pausing, State.Cancelling] {
         assert state.is_active()
         assert !state.is_terminal()
     }
@@ -21,7 +21,9 @@ test "create is never accepted by a present task and status always is" {
     for state in [
         State.Created,
         State.Queued,
+        State.Connecting,
         State.Initializing,
+        State.Resuming,
         State.Running,
         State.Pausing,
         State.Paused,
@@ -42,12 +44,14 @@ test "start is accepted only from a dormant state" {
     assert State.Queued.allows(.Start)
     assert !State.Running.allows(.Start)
     assert !State.Paused.allows(.Start)
-    assert State.Created.accepted_state(.Start) is .Some(.Initializing)
+    assert State.Created.accepted_state(.Start) is .Some(.Connecting)
 }
 
 test "pause is accepted only while work is running" {
     assert State.Running.allows(.Pause)
     assert State.Initializing.allows(.Pause)
+    assert State.Connecting.allows(.Pause)
+    assert State.Resuming.allows(.Pause)
     assert !State.Paused.allows(.Pause)
     assert !State.Created.allows(.Pause)
     assert State.Running.accepted_state(.Pause) is .Some(.Pausing)
@@ -58,14 +62,16 @@ test "resume accepts a paused task and a retryable failure" {
     assert State.Failed.allows(.Resume)
     assert !State.Created.allows(.Resume)
     assert !State.Completed.allows(.Resume)
-    assert State.Paused.accepted_state(.Resume) is .Some(.Initializing)
+    assert State.Paused.accepted_state(.Resume) is .Some(.Resuming)
 }
 
 test "cancel reaches every unsettled state but never a finished task" {
     for state in [
         State.Created,
         State.Queued,
+        State.Connecting,
         State.Initializing,
+        State.Resuming,
         State.Running,
         State.Pausing,
         State.Paused,
@@ -96,6 +102,8 @@ test "a terminal task accepts no mutating command" {
 
 test "state and command text is stable snake_case" {
     assert State.Created.as_str() == "created"
+    assert State.Connecting.as_str() == "connecting"
+    assert State.Resuming.as_str() == "resuming"
     assert State.Running.as_str() == "running"
     assert State.Cancelling.as_str() == "cancelling"
 }

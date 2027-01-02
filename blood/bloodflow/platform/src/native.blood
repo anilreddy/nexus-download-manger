@@ -97,8 +97,10 @@ pub enum NativeEvent {
     Exposed,
     /// A pointer button went down at a client-area position.
     Clicked { x: u64, y: u64, button: u64 },
-    /// A key went down. `keycode` is the platform's own code, untranslated.
-    KeyPressed { keycode: u64 },
+    /// A key went down. `keycode` is the platform's own code; `primary` and `shift` are the
+    /// modifier state it arrived with, so the shell can tell `Ctrl+N` from `N`. The name for the
+    /// keycode is [[Window.key_name]]'s job: a keycode on its own is not a key.
+    KeyPressed { keycode: u64, primary: bool, shift: bool },
     /// The user asked to close the window (a close button, `Alt+F4`, `WM_DELETE_WINDOW`).
     CloseRequested,
     /// The host destroyed the window underneath us.
@@ -115,7 +117,7 @@ pub fn NativeEvent.key(e: NativeEvent) -> str {
         .FocusLost => "focus_lost",
         .Exposed => "exposed",
         .Clicked { x, y, button } => "clicked",
-        .KeyPressed { keycode } => "key_pressed",
+        .KeyPressed { keycode: _, primary: _, shift: _ } => "key_pressed",
         .CloseRequested => "close_requested",
         .Destroyed => "destroyed",
     }
@@ -180,6 +182,30 @@ pub fn Window.next(w: Window) -> NativeEvent needs { bloodflow.platform.Xlib } {
         return x11_next(w)
     }
     NativeEvent.None
+}
+
+/// The next thing the host did, when one is already queued — `None` when none is, without waiting.
+///
+/// The transfer loop's poll: while a download runs, the loop asks this and sleeps between rounds
+/// instead of blocking in [[Window.next]], so frames are presented while the transfer is on the
+/// wire. It is never called when the window is idle.
+pub fn Window.try_next(w: Window) -> Option<NativeEvent> needs { bloodflow.platform.Xlib } {
+    if std.os.target_os() == 0u8 {
+        return x11_try_next(w)
+    }
+    .None
+}
+
+/// The shortcut name for `keycode`, when the host's keymap gives it one the shell's shortcut map binds.
+///
+/// The translation is the server's own: the keycode is looked up in the keymap the server holds, so
+/// `Space` is the space key on the layout in use rather than a number this code guessed. `None` when
+/// the key is not one the shortcut map binds — typing, for example — and the shell reports it
+/// untranslated rather than inventing a name.
+pub fn Window.key_name(w: Window, keycode: u64) -> Option<str> needs { bloodflow.platform.Xlib } {
+    match w.kind {
+        .X11(surface) => x11_key_name(surface.display, keycode),
+    }
 }
 
 /// Fills the whole client area with one `0x00RRGGBB` colour.

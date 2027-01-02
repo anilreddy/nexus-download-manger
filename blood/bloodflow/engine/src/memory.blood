@@ -10,7 +10,7 @@ namespace bloodflow.engine;
 /// How the fixture's `start` behaves.
 @derive(std.Eq, Copy, Show)
 pub enum StartMode {
-    /// Accept the start and stay `running`, so a test drives progress and later commands.
+    /// Accept the start and stay `connecting`, so a test drives progress and later commands.
     Stall,
     /// Accept the start and complete at once at the stated total size.
     AutoComplete,
@@ -239,7 +239,7 @@ priv fn MemoryState.start(
     if last == request_id {
         return CommandResult.already_applied(revision, current)
     }
-    if current is .Running || current is .Initializing {
+    if current is .Running || current is .Initializing || current is .Connecting || current is .Resuming {
         // A worker already owns this task; a fresh request must not add a second one.
         return CommandResult.already_applied(revision, current)
     }
@@ -254,13 +254,13 @@ priv fn MemoryState.start(
         return CommandResult.rejected(revision, current, memory_shutdown())
     }
     st.tasks[index].last_accepted = request_id
-    st.tasks[index].state = .Running
+    st.tasks[index].state = .Connecting
     st.tasks[index].workers = 1u64
     st.tasks[index].revision = revision + 1u64
     if st.start_mode is .AutoComplete {
         return st.complete(index)
     }
-    CommandResult.applied(revision + 1u64, .Running)
+    CommandResult.applied(revision + 1u64, .Connecting)
 }
 
 /// Pauses a running task. The fixture settles the pause durably before answering, so a caller
@@ -281,11 +281,11 @@ priv fn MemoryState.pause(
     if last == request_id || current is .Paused {
         return CommandResult.already_applied(revision, current)
     }
-    if !(current is .Running || current is .Initializing) {
+    if !(current is .Running || current is .Initializing || current is .Connecting || current is .Resuming) {
         return CommandResult.rejected(
             revision,
             current,
-            bloodflow.core.EngineError.invalid_state("pause needs a running task"),
+            bloodflow.core.EngineError.invalid_state("pause needs a task with work in progress"),
         )
     }
     st.tasks[index].last_accepted = request_id
@@ -318,7 +318,7 @@ priv fn MemoryState.resume(
     if last == request_id {
         return CommandResult.already_applied(revision, current)
     }
-    if current is .Running || current is .Initializing {
+    if current is .Running || current is .Initializing || current is .Connecting || current is .Resuming {
         return CommandResult.already_applied(revision, current)
     }
     if current is .Failed {
@@ -342,10 +342,10 @@ priv fn MemoryState.resume(
         return CommandResult.rejected(revision, current, memory_shutdown())
     }
     st.tasks[index].last_accepted = request_id
-    st.tasks[index].state = .Running
+    st.tasks[index].state = .Resuming
     st.tasks[index].workers = 1u64
     st.tasks[index].revision = revision + 1u64
-    CommandResult.applied(revision + 1u64, .Running)
+    CommandResult.applied(revision + 1u64, .Resuming)
 }
 
 /// Cancels a task and applies the partial-output policy.
@@ -394,6 +394,9 @@ priv fn MemoryState.set_start_mode(mut st: MemoryState, mode: StartMode) {
 }
 
 /// Records fixture progress and completes the task when it reaches its total.
+///
+/// Progress is the first bytes flowing, so a task still connecting or resuming moves to
+/// `running` when it records any.
 priv fn MemoryState.advance(
     mut st: MemoryState,
     task_id: bloodflow.core.TaskId,
@@ -404,13 +407,14 @@ priv fn MemoryState.advance(
     }
     let revision: u64 = st.tasks[index].revision
     let current: bloodflow.core.State = st.tasks[index].state
-    if !(current is .Running) {
+    if !(current is .Running || current is .Connecting || current is .Resuming) {
         return CommandResult.rejected(
             revision,
             current,
-            bloodflow.core.EngineError.invalid_state("progress is reported by a running task only"),
+            bloodflow.core.EngineError.invalid_state("progress is reported by an active task only"),
         )
     }
+    st.tasks[index].state = .Running
     let downloaded: u64 = st.tasks[index].downloaded
     let next_downloaded: u64 = if bytes > std.u64.MAX - downloaded {
         std.u64.MAX
@@ -439,11 +443,11 @@ priv fn MemoryState.fail(
     }
     let revision: u64 = st.tasks[index].revision
     let current: bloodflow.core.State = st.tasks[index].state
-    if !(current is .Running || current is .Initializing) {
+    if !(current is .Running || current is .Initializing || current is .Connecting || current is .Resuming) {
         return CommandResult.rejected(
             revision,
             current,
-            bloodflow.core.EngineError.invalid_state("only a running task can fail"),
+            bloodflow.core.EngineError.invalid_state("only a task with work in progress can fail"),
         )
     }
     st.tasks[index].state = .Failed

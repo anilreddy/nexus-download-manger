@@ -6,14 +6,16 @@
 /// shell owns the window, this module owns the screen, and the two meet in `main.blood`.
 ///
 /// What the platform delivers bounds what is live. The X11 adapter reports clicks (with a
-/// position and a button), resizes, exposes and focus changes — and nothing else: no pointer motion,
-/// no button release, no wheel, and keys only as raw keycodes the shell cannot translate. So the
-/// live path is click-to-activate: sidebar selection, row selection, search focus, the dialog, the
-/// menu, resize and repaint. Hover and press visuals are computed here and tested here, and stay
-/// off in the live window until the platform delivers motion. Keyboard dispatch is implemented
-/// here in full — focus order, typing in the search field, all thirteen shortcuts — and tested
-/// here; it runs the moment a key arrives as a translated name, which today it never does live.
-/// That gap is recorded in `blood-known-limitations.md`, not papered over.
+/// position and a button), resizes, exposes and focus changes — and keys by keycode, which the
+/// shell translates through the server's own keymap, so the shortcut keys arrive as names and
+/// the keyboard dispatch has a live caller at last. Typing a URL or a query is still
+/// untranslated: only the shortcut keys are named. So the live path is click-to-activate and
+/// shortcut-to-command: sidebar selection, row selection, search focus, the dialog, the menu,
+/// resize and repaint, and Start, Pause and Cancel from the keyboard. Hover and press visuals
+/// are computed here and tested here, and stay off in the live window until the platform
+/// delivers motion. Keyboard dispatch is implemented here in full — focus order, typing in the
+/// search field, all thirteen shortcuts — and tested here; the shortcut keys run it live, and
+/// typing runs it the moment a key arrives as a translated name.
 namespace bloodflow.shell;
 
 /// Where keyboard focus sits in the window.
@@ -126,6 +128,16 @@ pub struct Screen {
     pub height: u64,
     /// Whether motion is reduced: transitions collapse to zero, and progress follows downloads.
     pub reduced_motion: bool,
+    /// Whether the last key asked for a download to start: the Start command sets this, and the
+    /// shell clears it when it begins the exchange — the begin lives in the shell, where the
+    /// started exchange can go straight onto the pump task, so no begun socket is ever held in
+    /// this screen. A plain flag on purpose: a held exchange would make the whole screen linear.
+    pub pump_requested: bool,
+    /// Whether the shell has a pump task running for an exchange this screen began: while it is
+    /// set, no second exchange is begun, because the shell drives one transfer at a time and a
+    /// second begin would strand a socket no task owns. The shell sets it when it forks the
+    /// finish and clears it when the answer settles.
+    pub pump_active: bool,
 }
 
 /// A screen over an empty queue, at `width` by `height`, under `settings`.
@@ -176,6 +188,8 @@ pub fn Screen.open_recovered(
                 width: width,
                 height: height,
                 reduced_motion: false,
+                pump_requested: false,
+                pump_active: false,
             })
         },
     }
@@ -602,7 +616,7 @@ priv fn Screen.submit_dialog(mut s: Screen, at_ms: u64) needs { std.sys.Fs } {
 /// live handle: a Start drives the queue through the pump under it, and a Pause or Cancel on a
 /// running download asks the transfer to stop through it.
 pub fn Screen.key(mut s: Screen, primary: bool, shift: bool, key: str, at_ms: u64, live: bloodflow.desktop.PumpLive) -> bloodflow.window.Intent
-    needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, bloodflow.storage.StorageSink } {
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net } {
     let event: bloodflow.window.Event = bloodflow.window.Event.Key {
         primary: primary,
         shift: shift,
@@ -634,7 +648,7 @@ pub fn Screen.key(mut s: Screen, primary: bool, shift: bool, key: str, at_ms: u6
 
 /// A translated key, after the focus gate and Tab have had their say.
 priv fn Screen.dispatch_key(mut s: Screen, primary: bool, shift: bool, key: str, at_ms: u64, live: bloodflow.desktop.PumpLive)
-    needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, bloodflow.storage.StorageSink } {
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net } {
     if s.focus is .Dialog {
         if key == "Escape" {
             Screen.close_dialog(mut s)
@@ -695,14 +709,72 @@ priv fn Screen.dispatch_key(mut s: Screen, primary: bool, shift: bool, key: str,
     }
 }
 
+/// Whether `status` is a transfer the pump is running: connecting, resuming or downloading.
+///
+/// A pause or cancel asked of such a row goes through the live handle — the transfer stops at
+/// the next window — rather than through the queue, which cannot settle a transfer that is
+/// still on the wire. The three states are one condition here because the row's state at the
+/// moment of the ask is whichever phase the transfer is in, and all three mean "running".
+priv fn is_running(status: bloodflow.ui.Status) -> bool {
+    status is .Downloading || status is .Connecting || status is .Resuming
+}
+
+/// Begins the next download the queue may run, for the shell to finish on the pump task.
+///
+/// The begin half of Start, and the chain step after an answer settles: the queue's next ready
+/// download is dialled and its row marked — Resuming, or Connecting for a fresh one — and the
+/// started exchange is returned, so the caller finishes it where the body can stream without
+/// blocking the event loop: on the pump task in the shell, or in the calling test. The screen
+/// adopts the begun queue at once, so the row reads as running from the moment the begin
+/// returns. Nothing is begun while a pump task is already running: the shell drives one
+/// transfer at a time, and a second begin would strand a socket no task owns. `None` when the
+/// queue has nothing ready, or a transfer is already running.
+pub fn Screen.begin_next(mut s: Screen) -> Option<bloodflow.desktop.PumpStarted>
+    needs { std.sys.Dns, std.sys.Fs, std.sys.Net } {
+    if s.pump_active {
+        return .None
+    }
+    match bloodflow.desktop.Pump.begin_next(s.controller) {
+        .None => .None,
+        .Some(next) => {
+            s.controller = next.controller.clone()
+            .Some(next)
+        },
+    }
+}
+
+/// Records a finished exchange's answer on the live queue, and frees the pump for the next one.
+///
+/// The shell calls this when the pump task joins: the answer the exchange brought back lands on
+/// the queue the person has been looking at — rows added, paused or removed while the transfer
+/// ran are still there, because [[bloodflow.desktop.Controller.settle]] records only the one
+/// entry's outcome — and the pump clears, so the next download may begin.
+pub fn Screen.settle_pump(mut s: Screen, move finished: bloodflow.desktop.PumpFinished, at_ms: u64)
+    needs { std.sys.Fs } {
+    s.controller = bloodflow.desktop.Controller.settle(
+        s.controller, finished.id, finished.result, at_ms,
+    )
+    s.pump_active = false
+}
+
+/// Marks whether the shell has a pump task running for an exchange this screen began.
+///
+/// Set when the shell forks the finish, cleared by [[Screen.settle_pump]] when the answer
+/// settles: while it is set, [[Screen.begin_next]] begins nothing, so the shell never runs two
+/// transfers at once.
+pub fn Screen.set_pump_active(mut s: Screen, active: bool) {
+    s.pump_active = active
+}
+
 /// The command `c`, against the selected download where it has one.
 ///
-/// Start drives the queue through the pump: a queued download is started and finished by the
-/// engine, in queue order, under `max_concurrent` — which is why starting is a blocking step
-/// that returns when the transfer answers, not a state the row is left in. A paused or failed
-/// download is resumed first, which is a pure queue move, and the pump is what starts it
-/// afterwards. Pause holds a queued download, and asks a running one to stop and checkpoint
-/// through the live handle, so the row settles as paused with its partial kept. Cancel removes
+/// Start asks the shell to begin the next download: a paused or failed download is resumed
+/// first, which is a pure queue move, and a queued one — or the queue's next ready one when
+/// nothing is selected — is begun by the shell on the pump task, so the body streams without
+/// blocking the event loop. The begin itself is [[Screen.begin_next]]'s, and the shell drives
+/// the finish; this command only asks for it, by setting `pump_requested`. Pause holds a
+/// queued download, and asks a running one to stop and checkpoint through the live handle, so
+/// the row settles as paused with its partial kept. Cancel removes
 /// the row and, under the shutdown policy, its staging file and recovery record — never a
 /// published file — and for a running download it asks the transfer to stop through the live
 /// handle, so the pump settles the row and applies the policy once the transfer has stopped.
@@ -711,7 +783,7 @@ priv fn Screen.dispatch_key(mut s: Screen, primary: bool, shift: bool, key: str,
 /// not exist here, so it stays a no-op rather than a fake. Everything else acts on the queue,
 /// and the badges are refreshed after any change.
 priv fn Screen.apply_command(mut s: Screen, c: bloodflow.desktop.Command, at_ms: u64, live: bloodflow.desktop.PumpLive)
-    needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, bloodflow.storage.StorageSink } {
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net } {
     match c {
         .Add => {
             s.dialog = true
@@ -732,18 +804,14 @@ priv fn Screen.apply_command(mut s: Screen, c: bloodflow.desktop.Command, at_ms:
                                 s.controller =
                                     bloodflow.desktop.Controller.resume(s.controller, id)
                             } else if entry.status is .Queued {
-                                let report: bloodflow.desktop.PumpReport =
-                                    bloodflow.desktop.Pump.run(s.controller, at_ms, live)
-                                s.controller = report.controller
+                                s.pump_requested = true
                             }
                         },
                         .None => {},
                     }
                 },
                 .None => {
-                    let report: bloodflow.desktop.PumpReport =
-                        bloodflow.desktop.Pump.run(s.controller, at_ms, live)
-                    s.controller = report.controller
+                    s.pump_requested = true
                 },
             }
         },
@@ -752,7 +820,7 @@ priv fn Screen.apply_command(mut s: Screen, c: bloodflow.desktop.Command, at_ms:
                 .Some(id) => {
                     match bloodflow.desktop.Controller.entry(s.controller, id) {
                         .Some(entry) => {
-                            if entry.status is .Downloading {
+                            if is_running(entry.status) {
                                 bloodflow.desktop.PumpLive.request_pause(live, id)
                             } else if entry.status is .Queued {
                                 s.controller = bloodflow.desktop.Controller.pause(s.controller, id)
@@ -769,7 +837,7 @@ priv fn Screen.apply_command(mut s: Screen, c: bloodflow.desktop.Command, at_ms:
                 .Some(id) => {
                     match bloodflow.desktop.Controller.entry(s.controller, id) {
                         .Some(entry) => {
-                            if entry.status is .Downloading {
+                            if is_running(entry.status) {
                                 // The transfer stops at the next window and the pump settles
                                 // the row and the partial; the row goes from this screen now,
                                 // as the person asked.

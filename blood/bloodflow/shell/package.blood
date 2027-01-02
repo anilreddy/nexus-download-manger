@@ -25,7 +25,7 @@
 Package {
     name: "bloodflow.shell"
     entry: "bloodflow.shell.main"
-    caps: [.Clock, .Env, .Stdio, .Fs, .Net]
+    caps: [.Clock, .Env, .Stdio, .Fs, .Net, .Scheduler]
     test_caps: [.Clock, .Env, .Stdio, .Fs, .Net, .Scheduler]
     deps: [
         Dep { name: "bloodflow.config", caps: [] }

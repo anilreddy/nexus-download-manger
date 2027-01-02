@@ -71,7 +71,9 @@ Stable states are:
 
 - `created`: registered, validated enough to inspect, no transfer running;
 - `queued`: app has deferred start;
-- `initializing`: resolving/probing/opening/checking recovery;
+- `connecting`: resolving the host, dialling, and writing the request; ends when the request is on the wire;
+- `initializing`: reading and validating the response, and checking recovery state;
+- `resuming`: validating the checkpoint and the partial file before a continued transfer; ends when bytes flow, or when the transfer restarts from zero;
 - `running`: transferring or, for a torrent capability, uploading after completion only when separately modeled;
 - `pausing`: pause accepted, checkpoint not yet durable;
 - `paused`: no transfer work is running and resumable state is checkpointed;
@@ -82,6 +84,8 @@ Stable states are:
 
 Current Rust `Pending` maps to `created`, `Downloading` to `running`, and `Initializing`, `Queued`, `Paused`, `Completed`, `Failed`, `Cancelled` map directly. Transitional `pausing`/`cancelling` can be synthesized by an adapter until native engines expose them.
 
+Minor addition: `connecting` and `resuming` are backward-compatible additions to this list — a host accepts them, and no existing state changes meaning. A provider that cannot tell the dial apart from response validation may report `initializing` for the whole pre-transfer phase, and one that cannot tell resume validation apart from the resumed transfer may report `running` once it has accepted the resume; the Blood provider distinguishes all three steps. `initializing` keeps its name and still covers the response-validation and recovery-checking step; only the dial, which it used to cover as well, now has its own name.
+
 Terminal means `completed` or `cancelled`. `failed` is stopped but retryable by policy, so it is not terminal for command validation.
 
 ## State transition table
@@ -89,15 +93,15 @@ Terminal means `completed` or `cancelled`. `failed` is stopped but retryable by 
 | From | Command | Result |
 |---|---|---|
 | absent | `create` | `created` or `queued`; must not start network/file transfer |
-| `created`, `queued` | `start` | `initializing`, then `running`/`completed`/`failed` |
-| `initializing`, `running` | `pause` | `pausing`, then durable `paused` |
-| `paused` | `resume` | equivalent to `start` using validated checkpoint |
-| `failed` | `resume` | retry only if error/provider marks retryable; clears transient error after acceptance |
-| `initializing`, `running`, `pausing`, `paused`, `created`, `queued`, `failed` | `cancel` | `cancelling`, then `cancelled` |
+| `created`, `queued` | `start` | `connecting`, then `initializing`, then `running`/`completed`/`failed` |
+| `connecting`, `initializing`, `running`, `resuming` | `pause` | `pausing`, then durable `paused` |
+| `paused` | `resume` | `resuming`, then `running`/`completed`/`failed` |
+| `failed` | `resume` | `resuming`, then `running`/`completed`/`failed`; retry only if error/provider marks retryable; clears transient error after acceptance |
+| `connecting`, `initializing`, `running`, `resuming`, `pausing`, `paused`, `created`, `queued`, `failed` | `cancel` | `cancelling`, then `cancelled` |
 | `completed`, `cancelled` | mutating command | `invalid_state`, except duplicate command with same request ID |
 | any present state | `status`, `statistics` | authoritative snapshot, no state change |
 
-`start` on `initializing`/`running`, `pause` on `paused`, and `cancel` on `cancelled` are idempotent success only when the request is a replay or the operation's desired state is already true. They must never create a second worker.
+`start` on `connecting`/`initializing`/`running`/`resuming`, `pause` on `paused`, and `cancel` on `cancelled` are idempotent success only when the request is a replay or the operation's desired state is already true. They must never create a second worker.
 
 ## Commands
 

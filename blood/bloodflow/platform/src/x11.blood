@@ -12,8 +12,10 @@
 /// `@repr(transparent)` wrappers, so a `Display*` Xlib returned is the only kind of `Display*` this
 /// package can hold, and `NULL` is `Option`, so a failed open cannot be mistaken for a successful one.
 ///
-/// Nothing here polls. [[x11_next]] blocks inside `XNextEvent` until the server has something to say,
+/// Nothing here polls while the window is idle. [[x11_next]] blocks inside `XNextEvent` until the server has something to say,
 /// which is why an idle window costs no CPU: the process is asleep in the kernel, not checking.
+/// [[x11_try_next]] is the one exception, and it is only called while a transfer is running, where the
+/// loop must wake to repaint without waiting for a click.
 namespace bloodflow.platform;
 
 /// Everything the X11 adapter owns for one window: the connection to the server, the window on it, the
@@ -150,6 +152,8 @@ pub shareable extern service Xlib {
     fn set_input_focus(display: XDisplay, window: u64, revert_to: i32, time: u64) -> i32 = "XSetInputFocus";
     fn send_event(display: XDisplay, window: u64, propagate: i32, mask: i64, mut event: XEvent) -> i32 = "XSendEvent";
     fn next_event(display: XDisplay, mut event: XEvent) -> i32 = "XNextEvent";
+    fn pending_events(display: XDisplay) -> i32 = "XPending";
+    fn keycode_to_keysym(display: XDisplay, keycode: u64, index: i32) -> u64 = "XKeycodeToKeysym";
     fn sync(display: XDisplay, discard: i32) -> i32 = "XSync";
     fn flush(display: XDisplay) -> i32 = "XFlush";
     fn destroy_window(display: XDisplay, window: u64) -> i32 = "XDestroyWindow";
@@ -302,6 +306,109 @@ priv fn x11_wait(display: XDisplay, mut event: XEvent) -> i32 needs { bloodflow.
     0i32
 }
 
+/// How many events are already queued, without waiting for one.
+///
+/// `XPending` flushes the output buffer and reads whatever the server has already sent, so a
+/// zero here means nothing has arrived yet rather than that nothing ever will. The transfer
+/// loop asks this while a download runs — it must wake to repaint without waiting for a click —
+/// and never asks it when the window is idle, where [[x11_wait]] is the whole strategy.
+priv fn x11_pending(display: XDisplay) -> u64 needs { bloodflow.platform.Xlib } {
+    if std.os.target_os() == 0u8 {
+        let queued: i32 = Xlib.pending_events(display)
+        if queued <= 0i32 {
+            return 0u64
+        }
+        return queued.to_u64()
+    }
+    0u64
+}
+
+/// `ControlMask` from `X.h`: the modifier bit a `KeyPress` carries when Control is held.
+priv const X_CONTROL_MASK: u64 = 0x04u64;
+
+/// `ShiftMask` from `X.h`: the modifier bit a `KeyPress` carries when Shift is held.
+priv const X_SHIFT_MASK: u64 = 0x01u64;
+
+/// The keysyms the shell's shortcut map binds, from `keysymdef.h`: the unshifted level of each
+/// key, so a capital `P` and a lowercase `p` are the same shortcut — the shortcut comparison
+/// folds case anyway — and a shifted digit is not mistaken for its unshifted neighbour.
+priv const X_KEYSYM_SPACE: u64 = 0x20u64;
+priv const X_KEYSYM_PERIOD: u64 = 0x2Eu64;
+priv const X_KEYSYM_ESCAPE: u64 = 0xFF1Bu64;
+priv const X_KEYSYM_BACKSPACE: u64 = 0xFF08u64;
+priv const X_KEYSYM_RETURN: u64 = 0xFF0Du64;
+priv const X_KEYSYM_TAB: u64 = 0xFF09u64;
+priv const X_KEYSYM_UP: u64 = 0xFF52u64;
+priv const X_KEYSYM_DOWN: u64 = 0xFF54u64;
+priv const X_KEYSYM_LEFT: u64 = 0xFF51u64;
+priv const X_KEYSYM_RIGHT: u64 = 0xFF53u64;
+priv const X_KEYSYM_DELETE: u64 = 0xFFFFu64;
+
+/// The shortcut name for `keysym`, when the shell's shortcut map binds it.
+///
+/// Only the shortcut keys are named: a key the map does not bind has no name here, and the
+/// shell reports it untranslated rather than guessing — typing a URL into the dialog is still
+/// untranslated, which `blood-known-limitations.md` records. The name is the key the shortcut
+/// map spells it with, so `Space` is `Space` and not `" "`.
+pub fn x11_key_name(display: XDisplay, keycode: u64) -> Option<str> needs { bloodflow.platform.Xlib } {
+    if std.os.target_os() != 0u8 {
+        return .None
+    }
+    let keysym: u64 = Xlib.keycode_to_keysym(display, keycode, 0i32)
+    if keysym == X_KEYSYM_SPACE {
+        return .Some("Space")
+    }
+    if keysym == X_KEYSYM_PERIOD {
+        return .Some(".")
+    }
+    if keysym == X_KEYSYM_ESCAPE {
+        return .Some("Escape")
+    }
+    if keysym == X_KEYSYM_BACKSPACE {
+        return .Some("BackSpace")
+    }
+    if keysym == X_KEYSYM_RETURN {
+        return .Some("Enter")
+    }
+    if keysym == X_KEYSYM_TAB {
+        return .Some("Tab")
+    }
+    if keysym == X_KEYSYM_UP {
+        return .Some("Up")
+    }
+    if keysym == X_KEYSYM_DOWN {
+        return .Some("Down")
+    }
+    if keysym == X_KEYSYM_LEFT {
+        return .Some("Left")
+    }
+    if keysym == X_KEYSYM_RIGHT {
+        return .Some("Right")
+    }
+    if keysym == X_KEYSYM_DELETE {
+        return .Some("Delete")
+    }
+    if keysym == 0x50u64 || keysym == 0x70u64 {
+        return .Some("P")
+    }
+    if keysym == 0x4Eu64 || keysym == 0x6Eu64 {
+        return .Some("N")
+    }
+    if keysym == 0x46u64 || keysym == 0x66u64 {
+        return .Some("F")
+    }
+    if keysym == 0x52u64 || keysym == 0x72u64 {
+        return .Some("R")
+    }
+    if keysym == 0x4Fu64 || keysym == 0x6Fu64 {
+        return .Some("O")
+    }
+    if keysym == 0x54u64 || keysym == 0x74u64 {
+        return .Some("T")
+    }
+    .None
+}
+
 /// Opens the window, or says why not.
 pub fn x11_open(move spec: WindowSpec, display_name: str) -> OpenOutcome needs { bloodflow.platform.Xlib } {
     let opened: Option<XDisplay> = x11_display(display_name)
@@ -348,13 +455,31 @@ pub fn x11_next(w: Window) -> NativeEvent needs { bloodflow.platform.Xlib } {
     }
 }
 
+/// The next event when one is already queued, or `None` when none is.
+///
+/// This is the transfer loop's poll: it never waits, so the loop that calls it must sleep
+/// between rounds or it spins — and that loop runs only while a transfer is active, so an idle
+/// window still waits in [[x11_next]] instead of polling.
+pub fn x11_try_next(w: Window) -> Option<NativeEvent> needs { bloodflow.platform.Xlib } {
+    match w.kind {
+        .X11(surface) => {
+            if x11_pending(surface.display) == 0u64 {
+                return .None
+            }
+            let event: XEvent = XEvent { words: [0u64; 24] }
+            let _ = x11_wait(surface.display, mut event)
+            .Some(x11_decode(event, surface.id, surface.wm_protocols, surface.wm_delete))
+        },
+    }
+}
+
 /// Reads one `XEvent` by offset.
 ///
 /// The offsets, once, so the arms below can be read: word 0 holds the type in its low byte; a
 /// `ConfigureNotify` puts width and height in word 7 as two 32-bit halves; a `ClientMessage` puts its
 /// `message_type` atom in word 5 and `data.l[0]` in word 7 and the window it is for in word 4; a
 /// `ButtonPress` puts x and y in word 8 and the button number in the low half of word 10; a `KeyPress`
-/// puts the keycode in the high half of word 10.
+/// puts the modifier state in the low half of word 10 and the keycode in the high half of word 10.
 ///
 /// A close is a `ClientMessage` whose message type is `WM_PROTOCOLS` and whose first data word is
 /// `WM_DELETE_WINDOW`: the two atoms are different values, so the type is checked against the protocols
@@ -399,7 +524,12 @@ priv fn x11_decode(event: XEvent, window: u64, wm_protocols: u64, wm_delete: u64
         }
     }
     if kind == X_KEY_PRESS {
-        return NativeEvent.KeyPressed { keycode: (event.words[10] >> 32u64) & 0xFFFF_FFFFu64 }
+        let state: u64 = event.words[10] & 0xFFFF_FFFFu64
+        return NativeEvent.KeyPressed {
+            keycode: (event.words[10] >> 32u64) & 0xFFFF_FFFFu64,
+            primary: state & X_CONTROL_MASK != 0u64,
+            shift: state & X_SHIFT_MASK != 0u64,
+        }
     }
     if kind == X_DESTROY_NOTIFY {
         return NativeEvent.Destroyed

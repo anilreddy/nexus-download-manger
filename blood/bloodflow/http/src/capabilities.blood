@@ -60,7 +60,7 @@ pub fn HttpCapabilities.declared() -> HttpCapabilities {
 
 /// The Phase 2 declaration, for the HTTP provider that now transports bytes: plain HTTP,
 /// resume and range requests are verified by the download layer's loopback tests, and HTTPS
-/// stays declared — there is no TLS anywhere in this build, so it must never be claimed.
+/// stays declared — this build ships no TLS this project may safely integrate, so it must never be claimed.
 pub fn HttpCapabilities.verified() -> HttpCapabilities {
     HttpCapabilities {
         provider_id: "bloodflow.http",
