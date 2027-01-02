@@ -8,6 +8,11 @@ The colours come from the Blood palette in `blood/bloodflow/ui/src/theme.blood`:
 `accent_pressed` `#A91F35`, and the dark-surface focus red `#F04452`. Their measured contrast is in
 `blood/docs/phase2-theme-blood-palette.md`; nothing here introduces a colour that is not in that table.
 
+The current application icon is the supplied raster `bloodflow-app-icon.png`: a glowing crimson
+droplet/flame in a dark squircle tile (743 x 769, cropped from the supplied 1024 x 1024 artwork).
+The README header shows it. The SVG files below remain the editable masters for the earlier mark.
+
+- `bloodflow-app-icon.png` — current application icon (raster, supplied artwork).
 - `bloodflow-app-icon.svg` — canonical editable app-icon master (256 x 256 geometry, 1024 export).
 - `bloodflow-mark-light.svg` — transparent mark for light surfaces.
 - `bloodflow-mark-dark.svg` — transparent mark for dark surfaces.

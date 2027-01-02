@@ -140,7 +140,7 @@ The mechanism is small and it is tested:
 | --- | --- |
 | `crates/`, `Cargo.toml`, `Cargo.lock`, `vendor/` | the archived Rust implementation. Editing its identifiers would be rewriting history with no build to check it; `LEGACY-RUST.md` is its door. |
 | `docs/legacy-rust/`, the `NEXUS` prose in `docs/blood-migration/` | migration records that describe what was, in the names it was. |
-| `assets/icons/nexus-app-icon-{32,64,128,256,1024}.png`, `nexus-app-icon.ico` | the archived build embeds those exact file names with `include_bytes!`. The BloodFlow marks (`bloodflow-app.svg`, `bloodflow-mark-{light,dark}.svg`) are the identity the active tree and the README use. |
+| `assets/icons/nexus-app-icon-{32,64,128,256,1024}.png`, `nexus-app-icon.ico` | the archived build embeds those exact file names with `include_bytes!`. The BloodFlow marks (`bloodflow-app-icon.png`, `bloodflow-app.svg`, `bloodflow-mark-{light,dark}.svg`) are the identity the active tree and the README use. |
 | `.github/scripts/ui-smoke.sh`, `.github/scripts/zbus-backport-check.sh` | archived Rust CI helpers, each carrying a banner saying so; no workflow invokes them. |
 | branch names like `arena/5315ac2b-nexus-download-manager` inside phase reports | a record of which branch a change landed from. Renaming a branch would not rename the history it is describing. |
 | tags `v0.5.0-beta.2`, `v0.1.0-beta.1` | the source anchors of the withdrawn betas, documented in `docs/legacy-rust/release-inventory.md`. |
