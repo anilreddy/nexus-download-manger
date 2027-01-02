@@ -1,0 +1,521 @@
+/* The options page: the desktop application's settings dialog, widened.
+ *
+ * A rail on the left with the section names, a column of cards on the right. Each card is one
+ * question, and the hairline between rows is the same 1px the popup uses — the two surfaces should
+ * look like the same program, because they are.
+ */
+
+body {
+  background: var(--canvas);
+  min-height: 100vh;
+}
+
+.shell {
+  display: grid;
+  grid-template-columns: 208px minmax(0, 1fr);
+  min-height: 100vh;
+}
+
+/* ---------------------------------------------------------------------------------- rail ----- */
+
+.rail {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: 18px 14px;
+  background: var(--surface);
+  border-right: var(--hairline) solid var(--border);
+  position: sticky;
+  top: 0;
+  height: 100vh;
+}
+
+.rail-brand {
+  display: flex;
+  align-items: center;
+}
+
+.rail-brand .bf-brand {
+  border-radius: 8px;
+  box-shadow: var(--shadow-raised);
+}
+
+.rail-title {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  margin-top: -4px;
+}
+
+.wordmark {
+  font-size: var(--text-lg);
+  font-weight: var(--weight-semibold);
+  letter-spacing: -0.01em;
+}
+
+.rail-sub {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.09em;
+  color: var(--text-tertiary);
+}
+
+.rail-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin-top: var(--space-2);
+}
+
+.rail-link {
+  padding: 7px 9px;
+  border-radius: var(--radius-sm);
+  color: var(--text-secondary);
+  text-decoration: none;
+  font-size: var(--text-sm);
+  transition: background var(--duration-fast) var(--ease), color var(--duration-fast) var(--ease);
+}
+
+.rail-link:hover {
+  background: var(--surface-raised);
+  color: var(--text-primary);
+}
+
+.rail-link[aria-current="true"] {
+  background: var(--accent-tint);
+  color: var(--accent);
+  font-weight: var(--weight-medium);
+}
+
+.rail-status {
+  margin-top: auto;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 9px;
+  border: var(--hairline) solid var(--border);
+  border-radius: var(--radius-md);
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+}
+
+.status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: var(--radius-pill);
+  background: var(--text-tertiary);
+  flex: none;
+}
+
+.status-dot[data-state="local"] {
+  background: var(--success);
+}
+
+.status-dot[data-state="sync"] {
+  background: var(--warning);
+}
+
+.status-dot[data-state="error"] {
+  background: var(--danger);
+}
+
+/* ------------------------------------------------------------------------------- content ----- */
+
+.content {
+  padding: 28px 32px 48px;
+  max-width: 760px;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.page-head h1 {
+  margin: 0 0 6px;
+  font-size: 22px;
+  font-weight: var(--weight-semibold);
+  letter-spacing: -0.015em;
+}
+
+.lede {
+  margin: 0;
+  max-width: 60ch;
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+  line-height: 1.55;
+}
+
+.preview-pill {
+  display: inline-block;
+  margin-top: 10px;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  border: var(--hairline) solid color-mix(in srgb, var(--accent) 30%, transparent);
+  background: var(--accent-tint);
+  color: var(--accent);
+  font-size: 10px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.card {
+  border: var(--hairline) solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  box-shadow: var(--shadow-raised);
+  overflow: hidden;
+}
+
+.card-head {
+  padding: 14px 16px 12px;
+  border-bottom: var(--hairline) solid var(--border);
+}
+
+.card-head h2 {
+  margin: 0 0 4px;
+  font-size: var(--text-md);
+  font-weight: var(--weight-semibold);
+}
+
+.card-head p {
+  margin: 0;
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+  line-height: 1.55;
+  max-width: 62ch;
+}
+
+code {
+  font-family: var(--font-mono);
+  font-size: 0.92em;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--surface-raised);
+  border: var(--hairline) solid var(--border);
+}
+
+/* --------------------------------------------------------------------------------- rows ----- */
+
+.row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: 12px 16px;
+  border-bottom: var(--hairline) solid var(--border);
+}
+
+.row:last-child {
+  border-bottom: none;
+}
+
+.row--stack {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+}
+
+.row-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.row-title {
+  font-size: var(--text-sm);
+  color: var(--text-primary);
+  font-weight: var(--weight-medium);
+}
+
+.row-note {
+  font-size: var(--text-xs);
+  color: var(--text-tertiary);
+  line-height: 1.5;
+}
+
+.row-text .row-note {
+  max-width: 52ch;
+}
+
+.row-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: 12px 16px;
+  border-bottom: var(--hairline) solid var(--border);
+  flex-wrap: wrap;
+}
+
+.inline {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.grid-2 {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0;
+}
+
+.grid-2 > .row {
+  border-bottom: var(--hairline) solid var(--border);
+}
+
+.grid-2 > .row:first-child {
+  border-right: var(--hairline) solid var(--border);
+}
+
+.input {
+  width: 100%;
+  padding: 7px 10px;
+  border: var(--hairline) solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  color: var(--text-primary);
+  font-size: var(--text-sm);
+  transition: border-color var(--duration-fast) var(--ease), box-shadow var(--duration-fast) var(--ease);
+}
+
+.input:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent);
+}
+
+textarea.input {
+  resize: vertical;
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  line-height: 1.6;
+}
+
+select.input {
+  appearance: none;
+  background-image: linear-gradient(45deg, transparent 50%, var(--text-tertiary) 50%),
+    linear-gradient(135deg, var(--text-tertiary) 50%, transparent 50%);
+  background-position: calc(100% - 15px) 14px, calc(100% - 10px) 14px;
+  background-size: 5px 5px, 5px 5px;
+  background-repeat: no-repeat;
+  padding-right: 28px;
+}
+
+.unit {
+  font-size: var(--text-xs);
+  color: var(--text-tertiary);
+  min-width: 64px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* A switch in the theme's terms: a 32×18 track, a 14px thumb, and the accent when on. */
+.switch {
+  appearance: none;
+  width: 32px;
+  height: 18px;
+  flex: none;
+  margin-left: auto;
+  border-radius: var(--radius-pill);
+  background: var(--surface-sunken);
+  border: var(--hairline) solid var(--border-strong);
+  position: relative;
+  cursor: pointer;
+  transition: background var(--duration-fast) var(--ease), border-color var(--duration-fast) var(--ease);
+}
+
+.switch::after {
+  content: "";
+  position: absolute;
+  top: 1.5px;
+  left: 1.5px;
+  width: 13px;
+  height: 13px;
+  border-radius: var(--radius-pill);
+  background: var(--surface);
+  box-shadow: 0 1px 2px rgb(0 0 0 / 24%);
+  transition: transform var(--duration-fast) var(--ease), background var(--duration-fast) var(--ease);
+}
+
+.switch:checked {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.switch:checked::after {
+  transform: translateX(14px);
+  background: #fff;
+}
+
+/* ---------------------------------------------------------------------------- appearance ---- */
+
+.theme-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 10px;
+  padding: 14px 16px;
+  border-bottom: var(--hairline) solid var(--border);
+}
+
+.theme-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px;
+  border: var(--hairline) solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  cursor: pointer;
+  text-align: left;
+  transition: border-color var(--duration-fast) var(--ease), background var(--duration-fast) var(--ease);
+}
+
+.theme-card:hover {
+  border-color: var(--border-strong);
+}
+
+.theme-card[aria-checked="true"] {
+  border-color: var(--accent);
+  background: var(--accent-tint);
+}
+
+.theme-swatch {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  gap: 3px;
+  width: 100%;
+  height: 34px;
+  padding: 7px;
+  border-radius: var(--radius-sm);
+  border: var(--hairline) solid var(--border);
+  overflow: hidden;
+}
+
+.swatch-light {
+  background: #ffffff;
+}
+
+.swatch-dark {
+  background: #19191f;
+}
+
+.swatch-system {
+  flex-direction: row;
+  padding: 0;
+  gap: 0;
+}
+
+.swatch-half {
+  flex: 1;
+}
+
+.swatch-half.light {
+  background: #ffffff;
+}
+
+.swatch-half.dark {
+  background: #19191f;
+}
+
+.swatch-bar {
+  height: 3px;
+  width: 62%;
+  border-radius: 2px;
+  background: #c81e1e;
+}
+
+.swatch-dark .swatch-bar {
+  background: #dc2626;
+}
+
+.swatch-bar.short {
+  width: 38%;
+  opacity: 0.5;
+}
+
+.theme-name {
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
+}
+
+.theme-note {
+  font-size: var(--text-xs);
+  color: var(--text-tertiary);
+}
+
+/* -------------------------------------------------------------------------------- facts ----- */
+
+.facts {
+  margin: 0;
+  padding: 4px 16px 10px;
+}
+
+.fact {
+  display: grid;
+  grid-template-columns: 132px minmax(0, 1fr);
+  gap: var(--space-3);
+  padding: 8px 0;
+  border-bottom: var(--hairline) solid var(--border);
+}
+
+.fact:last-child {
+  border-bottom: none;
+}
+
+.fact dt {
+  font-size: var(--text-xs);
+  color: var(--text-tertiary);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  padding-top: 1px;
+}
+
+.fact dd {
+  margin: 0;
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+  line-height: 1.5;
+}
+
+.page-foot {
+  display: flex;
+  justify-content: space-between;
+  font-size: var(--text-xs);
+  color: var(--text-tertiary);
+  padding: 4px 2px;
+}
+
+.page-foot a {
+  color: var(--accent);
+  text-decoration: none;
+}
+
+.page-foot a:hover {
+  text-decoration: underline;
+}
+
+@media (max-width: 720px) {
+  .shell {
+    grid-template-columns: 1fr;
+  }
+
+  .rail {
+    position: static;
+    height: auto;
+    border-right: none;
+    border-bottom: var(--hairline) solid var(--border);
+  }
+
+  .rail-nav {
+    flex-direction: row;
+    flex-wrap: wrap;
+  }
+
+  .content {
+    padding: 20px 16px 32px;
+  }
+
+  .grid-2 {
+    grid-template-columns: 1fr;
+  }
+}

@@ -66,7 +66,7 @@ needs a window, and a window needs a renderer this project does not have yet
 | BitTorrent | **Planned.** The protocol is recognised; no transfer code exists |
 | Multi-connection / segmented transfer | **Not implemented** — the capability flag is `false` |
 | Installers, packages, auto-update | **Not implemented** |
-| The browser extension | **Sources exist and validate**, but it targets the loopback bridge of the archived Rust app; the Blood application has no bridge server yet |
+| The browser extension | **Built and validated** (MV3, preview + 25 tests), but the Blood application has no bridge server yet: it queues rather than sends |
 
 ## Features
 
@@ -310,13 +310,23 @@ provider path is exercised. Neither opens a window, because there is no window t
 ### The browser extension
 
 ```sh
-python3 browser-extensions/build.py    # validates and packages the extension sources
+python3 browser-extensions/build.py --check                     # manifests, sources, icons
+node --test "browser-extensions/test/*.test.mjs"                # the pure modules
+python3 -m http.server 8080 --directory browser-extensions      # then open /preview/
 ```
 
-Read this before installing it: the extension sends a link to a loopback bridge that the **archived
-Rust application** implemented. The Blood application has no bridge server yet, so the extension has
-nothing to talk to and is tracked as unported rather than working. Details and the current status are
-in [browser-extensions/README.md](browser-extensions/README.md).
+Manifest V3, in the desktop application's own visual language: the squircle arterial-droplet emblem in
+four toolbar states, Light / System / Dark resolved the way `Preference.resolve` resolves it, hairline
+borders and tabular counters. It scans a page's links, media, sources, embeds, canvas exports and
+stream manifests, reads two response headers to catch attachments a page never linked, and hands the
+result to BloodFlow over **native messaging**, with a loopback WebSocket and HTTP as fallbacks.
+
+Read this before installing it: the **Blood application still has no bridge server**, so an installed
+extension shows *Offline / Queueing* and holds hand-offs in memory. Everything that does not need the
+daemon — scanning, de-duplication, the capture list, every surface — works, and the protocol the
+daemon has to speak is written down in
+[browser-extensions/docs/pairing-protocol.md](browser-extensions/docs/pairing-protocol.md). Details
+are in [browser-extensions/README.md](browser-extensions/README.md).
 
 ## Project structure
 
