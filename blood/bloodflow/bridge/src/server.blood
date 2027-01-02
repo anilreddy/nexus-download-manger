@@ -1,0 +1,414 @@
+/// The loopback HTTP facade: one listener, one request per connection, one answer.
+///
+/// The daemon binds `127.0.0.1`, never `0.0.0.0` — `SocketAddr.localhost` is the only address this
+/// file names — so the port is reachable from this machine and from nowhere else. No configuration
+/// changes that, which is the difference between a bridge and a network service.
+///
+/// Every request is answered. A wrong token gets `401` with `unauthenticated`, an unknown path gets
+/// `404` with `bad_request`, a frame that is not JSON gets `400`, and a batch past the bound gets
+/// `413` with `too_large`; silence would be indistinguishable from a lost request and the extension
+/// would retry forever. `docs/pairing-protocol.md` states that rule; this file is where it holds.
+///
+/// The behaviour that is not about HTTP at all — what a `hello` answers, what an `enqueue` does, what
+/// idempotence means — lives in [[Daemon.take]], so the native messaging loop in `native.blood` runs
+/// exactly the same code over a different pipe.
+namespace bloodflow.bridge;
+
+/// The port the extension's HTTP transport dials by default.
+pub const DEFAULT_PORT: u16 = 47821u16;
+
+/// The largest body this server accepts. The extension caps a batch far below this.
+pub const MAX_BODY: u64 = 1048576u64;
+
+/// The name this daemon reports in `hello`, and the name the native messaging manifest installs.
+pub const DAEMON_NAME: str = "bloodflowd";
+
+/// Where a daemon gets its port and its token: the environment, and nothing else.
+///
+/// A token from the environment is checked with [[token_well_formed]] before it is used, so a stray
+/// newline in a shell profile is a startup message rather than a pairing failure nobody can explain.
+/// With no token the daemon refuses every socket request: there is no mode where an unconfigured
+/// bridge quietly accepts hand-offs from any page that can reach the port.
+pub struct Settings {
+    pub port: u16,
+    pub token: str,
+}
+
+/// The port named by `BLOODFLOW_BRIDGE_PORT`, or the default. A value that is not a port is the
+/// default rather than a failure: the line printed at startup names the port in use either way.
+pub fn Settings.from_env() -> Settings needs { std.sys.Env } {
+    let port: u16 = match std.sys.Env.var("BLOODFLOW_BRIDGE_PORT") {
+        .Some(text) => match parse_port(text) {
+            .Some(found) => found,
+            .None => DEFAULT_PORT,
+        },
+        .None => DEFAULT_PORT,
+    }
+    let token: str = match std.sys.Env.var("BLOODFLOW_BRIDGE_TOKEN") {
+        .Some(found) => found,
+        .None => "",
+    }
+    Settings { port: port, token: token }
+}
+
+/// The value of `text` when it is a whole decimal port in 1..=65535.
+///
+/// Written here rather than taken from `bloodflow.config`, which parses the same shape for its own
+/// settings: a bridge that depended on the configuration package would drag the whole settings model
+/// into a process whose entire configuration is two environment variables.
+pub fn parse_port(text: str) -> Option<u16> {
+    if text.len == 0u64 || text.len > 5u64 {
+        return .None
+    }
+    let value: u64 = 0u64
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        value = value * 10u64 + b.to_u64() - 48u64
+        i = i + 1u64
+    }
+    if value == 0u64 || value > 65535u64 {
+        return .None
+    }
+    .Some(value.to_u16())
+}
+
+/// One answer: the frame, and the status an HTTP client is given for it.
+///
+/// The native messaging loop uses the frame and ignores the status, because a pipe has no status
+/// line; keeping both in one value is what stops the two transports from drifting apart.
+@derive(std.Eq, Show)
+pub struct Answer {
+    pub status: Status,
+    pub frame: Envelope,
+}
+
+/// An answer carrying `e`.
+pub fn Answer.of(status: Status, move e: Envelope) -> Answer {
+    Answer { status: status, frame: e }
+}
+
+/// An answer refusing with `e`.
+pub fn Answer.refuse(id: str, e: BridgeError) -> Answer {
+    Answer {
+        status: Status.for_code(BridgeError.code(e)),
+        frame: error_envelope(id, e),
+    }
+}
+
+/// The daemon's state between requests: the batches it remembers, its token and its version.
+///
+/// There is no transfer engine in this phase, so no speed and no flow is reported: `status` answers
+/// `speed: 0` and the count of remembered batches, which is what is actually known. A fabricated speed
+/// would draw a convincing sparkline for work that never started.
+pub struct Daemon {
+    pub queue: Queue,
+    pub token: str,
+    pub version: str,
+    pub port: u16,
+    pub served: u64,
+}
+
+/// A daemon that has seen nothing yet.
+pub fn Daemon.new(token: str, version: str, port: u16) -> Daemon {
+    Daemon {
+        queue: Queue.empty(),
+        token: token,
+        version: version,
+        port: port,
+        served: 0u64,
+    }
+}
+
+/// A daemon with an explicit queue bound, which is how a test reaches eviction.
+pub fn Daemon.bounded(token: str, version: str, port: u16, limit: u64) -> Daemon {
+    Daemon {
+        queue: Queue.bounded(limit),
+        token: token,
+        version: version,
+        port: port,
+        served: 0u64,
+    }
+}
+
+/// `d` with `e` as its token and one more answer counted.
+pub fn Daemon.retokened(d: Daemon, token: str) -> Daemon {
+    Daemon {
+        queue: d.queue,
+        token: token,
+        version: d.version.clone(),
+        port: d.port,
+        served: d.served + 1u64,
+    }
+}
+
+/// `d` with a different queue, which is how an accepted batch is carried forward.
+pub fn Daemon.with_queue(d: Daemon, queue: Queue) -> Daemon {
+    Daemon {
+        queue: queue,
+        token: d.token.clone(),
+        version: d.version.clone(),
+        port: d.port,
+        served: d.served,
+    }
+}
+
+/// `d` with one more answer counted, everything else unchanged.
+pub fn Daemon.counted(d: Daemon) -> Daemon {
+    Daemon {
+        queue: d.queue,
+        token: d.token.clone(),
+        version: d.version.clone(),
+        port: d.port,
+        served: d.served + 1u64,
+    }
+}
+
+/// Whether a caller presented this daemon's token.
+///
+/// A daemon with no token refuses everything. That is deliberate: the alternative — treating "no token
+/// configured" as "no authentication required" — turns a misconfiguration into an open port.
+pub fn Daemon.paired(d: Daemon, presented: str) -> bool {
+    if d.token.len == 0u64 {
+        return false
+    }
+    token_matches(d.token, presented)
+}
+
+/// The `401` every unauthenticated request gets, which says nothing about what was sent.
+pub fn unauthorised() -> Answer {
+    Answer {
+        status: Status.Unauthorized,
+        frame: error_envelope("", BridgeError.Unauthenticated),
+    }
+}
+
+/// The status frame: what this daemon actually knows, which is how many batches it holds.
+pub fn Daemon.status(d: Daemon, id: str) -> Answer {
+    Answer.of(Status.Ok, status_envelope(id, 0u64, Queue.len(d.queue)))
+}
+
+/// One `enqueue`, with the idempotence the protocol requires.
+///
+/// A `batch` this daemon has already answered is answered again with the first answer and nothing is
+/// enqueued, so a client that retried because it never read the reply does not get two downloads.
+pub fn Daemon.enqueue(move d: Daemon, move e: Envelope) -> (Answer, Daemon) {
+    let id: str = e.id.clone()
+    let batch: str = e.batch.clone()
+    if batch.len == 0u64 {
+        return (
+            Answer.refuse(id, BridgeError.BadRequest { detail: "an enqueue names no batch" }),
+            Daemon.counted(d),
+        )
+    }
+    match Queue.seen(d.queue, batch) {
+        .Some(stored) => {
+            let repeat: Answer = Answer.of(
+                Status.Accepted,
+                accepted_envelope(id, stored.batch.clone(), stored.accepted, stored.rejected, Vec.new()),
+            )
+            return (repeat, Daemon.counted(d))
+        }
+        .None => {}
+    }
+    let items: Vec<Item> = try {
+        validate_items(e.items)?
+    } catch {
+        err => return (Answer.refuse(id, err), Daemon.counted(d))
+    }
+    let count: u64 = items.len()
+    let entry: Stored = Stored {
+        batch: batch.clone(),
+        accepted: count,
+        rejected: 0u64,
+        items: count,
+    }
+    let answer: Answer = Answer.of(
+        Status.Accepted,
+        accepted_envelope(id, batch.clone(), count, 0u64, Vec.new()),
+    )
+    let grown: Queue = Queue.remember(d.queue, move entry)
+    let next: Daemon = Daemon.with_queue(Daemon.counted(d), grown)
+    (answer, next)
+}
+
+/// The one place a frame's `type` decides what happens, shared by both transports.
+///
+/// The caller has already established that the frame is from a paired client — a bearer token on HTTP,
+/// or the operating system's own channel on native messaging — so this function is about the protocol
+/// rather than about authentication. An unknown `type` is `bad_request`, never silence.
+pub fn Daemon.take(move d: Daemon, move e: Envelope) -> (Answer, Daemon) {
+    if e.kind == "hello" {
+        let answer: Answer = Answer.of(
+            Status.Ok,
+            hello_envelope(e.id, DAEMON_NAME, d.version.clone(), true),
+        )
+        return (answer, Daemon.counted(d))
+    }
+    if e.kind == "enqueue" {
+        return Daemon.enqueue(move d, move e)
+    }
+    if e.kind == "status.request" {
+        let answer: Answer = Daemon.status(d, e.id)
+        return (answer, Daemon.counted(d))
+    }
+    if e.kind == "pause" || e.kind == "resume" {
+        // Accepted and answered with a status, which names no flows yet: no engine is wired to the
+        // bridge, and an answer that pretended to pause something would be a lie in the popup.
+        let answer: Answer = Daemon.status(d, e.id)
+        return (answer, Daemon.counted(d))
+    }
+    if e.kind == "telemetry.open" {
+        let answer: Answer = Answer.of(
+            Status.Ok,
+            Envelope { id: e.id, kind: "ui", opened: "telemetry" },
+        )
+        return (answer, Daemon.counted(d))
+    }
+    let refused: Answer = Answer.refuse(
+        e.id,
+        BridgeError.BadRequest { detail: "an unknown message type" },
+    )
+    (refused, Daemon.counted(d))
+}
+
+/// One HTTP request, answered: authentication, routing, then [[Daemon.take]].
+///
+/// The path is checked before the body so an unknown path is `404` whatever the body says, and the
+/// body is parsed before the token is examined so `bad_request` and `unauthenticated` are told apart.
+/// A request that carries the token in the body (the `hello` exchange) and one that carries it as a
+/// bearer are both measured against the same secret, in the same constant time.
+pub fn Daemon.handle(move d: Daemon, request: Request) -> (Answer, Daemon) {
+    let known: bool = request.path == "/v1/hello"
+        || request.path == "/v1/enqueue"
+        || request.path == "/v1/status"
+        || request.path == "/v1/status.request"
+        || request.path == "/v1/pause"
+        || request.path == "/v1/resume"
+        || request.path == "/v1/telemetry/open"
+    if !known {
+        return (
+            Answer.refuse("", BridgeError.BadRequest { detail: "no such path" }),
+            Daemon.counted(d),
+        )
+    }
+    if request.method != "POST" && request.method != "GET" {
+        return (
+            Answer.refuse("", BridgeError.BadRequest { detail: "an unsupported method" }),
+            Daemon.counted(d),
+        )
+    }
+    let empty: bool = request.body.len == 0u64
+    if empty {
+        if request.path != "/v1/status" {
+            return (
+                Answer.refuse("", BridgeError.BadRequest { detail: "the body is empty" }),
+                Daemon.counted(d),
+            )
+        }
+        if !Daemon.paired(d, request.bearer) {
+            return (unauthorised(), Daemon.counted(d))
+        }
+        let answer: Answer = Daemon.status(d, "")
+        return (answer, Daemon.counted(d))
+    }
+    let envelope: Envelope = try {
+        parse_envelope(request.body)?
+    } catch {
+        err => return (Answer.refuse("", err), Daemon.counted(d))
+    }
+    let presented: str = if envelope.token.len > 0u64 {
+        envelope.token.clone()
+    } else {
+        request.bearer.clone()
+    }
+    if !Daemon.paired(d, presented) {
+        return (unauthorised(), Daemon.counted(d))
+    }
+    Daemon.take(move d, move envelope)
+}
+
+/// The status a read failure is answered with, when there is still a peer to answer.
+pub fn status_for(e: HttpError) -> Status {
+    match e {
+        .Closed => .BadRequest,
+        .HeadTooLarge => .TooLarge,
+        .BodyTooLarge => .TooLarge,
+        .Malformed => .BadRequest,
+    }
+}
+
+/// The `Reply` an answer is written as.
+pub fn Answer.reply(a: Answer) -> Reply {
+    Reply { status: a.status, body: render_envelope(a.frame) }
+}
+
+/// Serves connections until `budget` of them have been answered, or forever when `budget` is zero.
+///
+/// The listener is closed on every path, including the failing one, so a daemon that could not bind or
+/// could not accept leaves no descriptor behind. Each connection is answered and closed before the
+/// next is accepted: one request at a time is a limit this phase is happy to have, because a bridge
+/// that two tabs can saturate is a bridge whose bounds are not real.
+pub fn serve(move d: Daemon, budget: u64) -> Daemon fails { std.sys.IoError }
+    needs { std.sys.Net, std.sys.Stdio } {
+    let listener: std.os.Fd = std.sys.Net.listen(
+        std.sys.SocketAddr.localhost(d.port), std.sys.ListenOptions { backlog: 32 },
+    )?
+    let port: u16 = try {
+        std.sys.Net.local_port(listener)?
+    } catch {
+        err => {
+            std.sys.Net.close_quiet(move listener)
+            fail err
+        }
+    }
+    std.sys.Stdio.eprintln("bridge: listening on 127.0.0.1:${port}")
+    let running: bool = true
+    let state: Daemon = d
+    while running {
+        let accepted: std.Result<std.os.Fd, std.sys.IoError> = try {
+            std.Result.Ok { value: std.sys.Net.accept(listener)? }
+        } catch {
+            err => std.Result.Err { error: err },
+        }
+        match accepted {
+            .Err { .. } => {
+                std.sys.Net.close_quiet(move listener)
+                fail std.sys.io_of(std.os.EINTR, "accept")
+            }
+            .Ok { value: peer } => {
+                let read: std.Result<Request, HttpError> = try {
+                    std.Result.Ok { value: read_request(peer, MAX_BODY)? }
+                } catch {
+                    err => std.Result.Err { error: err },
+                }
+                match read {
+                    .Ok { value } => {
+                        let turn: (Answer, Daemon) = Daemon.handle(move state, value)
+                        let (answer, after) = turn
+                        let status: Status = answer.status
+                        let body: str = render_envelope(answer.frame)
+                        let _sent: bool = write_response(peer, status, body)
+                        state = after
+                    }
+                    .Err { error } => {
+                        let _sent: bool = write_response(
+                            peer,
+                            status_for(error),
+                            render_envelope(error_envelope("", BridgeError.Malformed { detail: HttpError.text(error) })),
+                        )
+                    }
+                }
+                std.sys.Net.close_quiet(move peer)
+                if budget > 0u64 && state.served >= budget {
+                    running = false
+                }
+            }
+        }
+    }
+    std.sys.Net.close_quiet(move listener)
+    state
+}

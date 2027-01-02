@@ -5,12 +5,16 @@ machine. It is the browser half of the application in `blood/`, and it looks lik
 squircle arterial-droplet emblem, the same Light / System / Dark setting resolved the same way, the
 same hairline borders and tabular counters.
 
-> **Status: the extension is complete; the daemon it talks to is not.** The Blood implementation in
-> `blood/bloodflow/` has no bridge server yet, so an installed extension reports
-> **Offline / Queueing** and queues hand-offs in memory. What it can do without a daemon — scan a page,
-> de-duplicate targets, keep the list, render every surface — works today, and the pairing protocol it
-> will speak is written down in [`docs/pairing-protocol.md`](docs/pairing-protocol.md). Nothing here
-> claims an end-to-end transfer that has not run.
+> **Status: the extension is complete, and the daemon it talks to now exists for two of its three
+> transports.** `blood/bloodflow/bridge` speaks the protocol in
+> [`docs/pairing-protocol.md`](docs/pairing-protocol.md) over **native messaging** and **loopback HTTP**;
+> the WebSocket transport (`ws://127.0.0.1:47822`) is not implemented, and the extension falls through to
+> HTTP as the protocol says. The daemon accepts, validates, remembers (bounded at 64 batches) and
+> acknowledges a hand-off; it does not start a download yet, so the queue is not wired to the download
+> engine. Without a daemon the extension reports **Offline / Queueing** and holds hand-offs in memory.
+> Nothing here claims an end-to-end transfer that has not run, and
+> [`../blood/docs/phase2-bridge.md`](../blood/docs/phase2-bridge.md) records exactly what the daemon does
+> and does not do.
 
 ## Look at it without installing anything
 

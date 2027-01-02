@@ -66,7 +66,7 @@ needs a window, and a window needs a renderer this project does not have yet
 | BitTorrent | **Planned.** The protocol is recognised; no transfer code exists |
 | Multi-connection / segmented transfer | **Not implemented** — the capability flag is `false` |
 | Installers, packages, auto-update | **Not implemented** |
-| The browser extension | **Built and validated** (MV3, preview + 25 tests), but the Blood application has no bridge server yet: it queues rather than sends |
+| The browser extension | **Built and validated** (MV3, preview + 27 tests) against a Blood bridge daemon (`bloodflow.bridge`) that speaks native messaging and loopback HTTP |
 
 ## Features
 
@@ -321,18 +321,20 @@ borders and tabular counters. It scans a page's links, media, sources, embeds, c
 stream manifests, reads two response headers to catch attachments a page never linked, and hands the
 result to BloodFlow over **native messaging**, with a loopback WebSocket and HTTP as fallbacks.
 
-Read this before installing it: the **Blood application still has no bridge server**, so an installed
-extension shows *Offline / Queueing* and holds hand-offs in memory. Everything that does not need the
-daemon — scanning, de-duplication, the capture list, every surface — works, and the protocol the
-daemon has to speak is written down in
-[browser-extensions/docs/pairing-protocol.md](browser-extensions/docs/pairing-protocol.md). Details
-are in [browser-extensions/README.md](browser-extensions/README.md).
+Read this before installing it: the daemon it talks to, `blood/bloodflow/bridge`, exists and speaks the
+protocol in [browser-extensions/docs/pairing-protocol.md](browser-extensions/docs/pairing-protocol.md)
+over **native messaging** and **loopback HTTP** — it accepts, validates, remembers and acknowledges a
+batch, and nothing is downloaded yet, because the queue is not wired to the download engine. The
+WebSocket transport is not implemented. What the extension does without a daemon — scanning,
+de-duplication, the capture list, every surface — works, and it queues in memory when the daemon is
+not there. Details are in [browser-extensions/README.md](browser-extensions/README.md) and
+[blood/docs/phase2-bridge.md](blood/docs/phase2-bridge.md).
 
 ## Project structure
 
 ```
 blood/                     the active implementation
-├── workspace.blood          25 members, the pinned toolchain, no fetched packages
+├── workspace.blood          26 members, the pinned toolchain, no fetched packages
 ├── bloodflow/
 │   ├── core/                domain types, validation, identifiers, capability set (no dependency)
 │   ├── config/              the configuration tree, its rules, BLOODFLOW_* overrides (no dependency)
@@ -354,6 +356,7 @@ blood/                     the active implementation
 │   ├── session/ runtime/    configuration, the event bus, shutdown, the log sink
 │   ├── platform/            the window interface and its X11 adapter (the only file naming a C symbol)
 │   ├── shell/               the desktop program root: a real window, a blocking event loop
+│   ├── bridge/              the daemon the browser extension talks to (native messaging, loopback HTTP)
 │   ├── app/                 the bootstrap program root
 │   ├── conformance/         the deterministic end-to-end program
 │   └── audit/               capability proofs for the pinned compiler (tests only)

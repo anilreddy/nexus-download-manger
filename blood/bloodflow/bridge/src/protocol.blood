@@ -1,0 +1,238 @@
+/// The envelope from `browser-extensions/docs/pairing-protocol.md`, as a value.
+///
+/// One struct carries every message the protocol defines, because the wire shape is one object with a
+/// `type` and a handful of fields that differ per message. Decoding is lenient — an unknown key is
+/// skipped, a missing field takes its default — and encoding is strict about the documented names, so
+/// a message this daemon writes is exactly the message the extension's `bridge.js` parses.
+///
+/// The error codes are the document's, not this file's invention: `unauthenticated`,
+/// `unsupported_version`, `bad_request`, `too_large`, `busy`, `internal`.
+namespace bloodflow.bridge;
+
+/// The protocol version this daemon speaks. A frame with a different `v` is answered with
+/// [[BridgeError.UnsupportedVersion]] rather than parsed optimistically.
+pub const PROTOCOL_VERSION: u64 = 1u64;
+
+/// The most items one `enqueue` may carry. A page with thousands of segments is a page whose
+/// selection was a mistake, and buffering it is how a daemon becomes a memory leak.
+pub const MAX_ITEMS: u64 = 256u64;
+
+/// The longest text field accepted, in bytes. A URL is short; a filename is short; a page URL is
+/// short. Anything longer is refused instead of stored.
+pub const MAX_TEXT: u64 = 4096u64;
+
+/// What the extension is allowed to record about the original request, and nothing more: whether a
+/// session existed, never its value.
+@derive(std.Json, Show)
+@std.Json(omit_empty)
+pub struct Auth {
+    @std.Json(rename: "hasReferer")
+    pub has_referer: bool = false,
+    @std.Json(rename: "hasCookies")
+    pub has_cookies: bool = false,
+    @std.Json(rename: "hasAuthorization")
+    pub has_authorization: bool = false,
+    @std.Json(rename: "headerNames")
+    pub header_names: Option<Vec<str>> = .None,
+}
+
+/// One thing to download.
+@derive(std.Json, Show)
+@std.Json(omit_empty)
+pub struct Item {
+    pub url: str = "",
+    pub filename: str = "",
+    pub mime: Option<str> = .None,
+    pub bytes: Option<u64> = .None,
+    pub category: str = "",
+    pub reason: str = "",
+    @std.Json(rename: "pageUrl")
+    pub page_url: Option<str> = .None,
+    pub auth: Option<Auth> = .None,
+}
+
+/// One rejection, named, so the popup can say which item failed rather than "1 failed".
+@derive(std.Json, Show)
+@std.Json(omit_empty)
+pub struct Rejection {
+    pub url: str = "",
+    pub code: str = "",
+    pub message: str = "",
+}
+
+/// The request or the answer: every field the protocol defines, any of which may be absent.
+///
+/// `kind` is the protocol's `type`, renamed because `type` is a keyword in this language and
+/// `@std.Json(rename:)` is how a field says what it is on the wire.
+@derive(std.Json, Show)
+@std.Json(omit_empty)
+pub struct Envelope {
+    pub v: u64 = PROTOCOL_VERSION,
+    pub id: str = "",
+    @std.Json(rename: "type")
+    pub kind: str = "",
+    pub client: str = "",
+    pub daemon: str = "",
+    pub version: str = "",
+    pub protocol: u64 = 0u64,
+    pub token: str = "",
+    @std.Json(rename: "tokenHint")
+    pub token_hint: Option<str> = .None,
+    pub paired: Option<bool> = .None,
+    pub batch: str = "",
+    @std.Json(rename: "sentAt")
+    pub sent_at: str = "",
+    pub items: Option<Vec<Item>> = .None,
+    pub accepted: Option<u64> = .None,
+    pub rejected: Option<u64> = .None,
+    pub rejections: Option<Vec<Rejection>> = .None,
+    pub flow: str = "",
+    pub speed: Option<u64> = .None,
+    pub queued: Option<u64> = .None,
+    pub code: str = "",
+    pub message: str = "",
+    pub opened: str = "",
+}
+
+/// Why a frame was refused, as the protocol's own error codes.
+@derive(std.Eq, Show)
+pub enum BridgeError {
+    /// The bytes were not JSON, or not this shape.
+    Malformed { detail: str },
+    /// The frame asked for a version this daemon does not speak.
+    UnsupportedVersion { found: u64 },
+    /// A `hello` without the token this daemon was started with.
+    Unauthenticated,
+    /// A field was missing, empty or outside the documented bounds.
+    BadRequest { detail: str },
+    /// More items than [[MAX_ITEMS]].
+    TooLarge { items: u64 },
+    /// The daemon cannot take the work right now.
+    Busy { detail: str },
+    /// Something the daemon did not expect; always the daemon's fault.
+    Internal { detail: str },
+}
+
+/// The stable string the protocol names for `e`.
+pub fn BridgeError.code(e: BridgeError) -> str {
+    match e {
+        .Malformed => "bad_request",
+        .UnsupportedVersion => "unsupported_version",
+        .Unauthenticated => "unauthenticated",
+        .BadRequest => "bad_request",
+        .TooLarge => "too_large",
+        .Busy => "busy",
+        .Internal => "internal",
+    }
+}
+
+/// A sentence for a person, which the extension shows next to the item.
+pub fn BridgeError.message(e: BridgeError) -> str {
+    match e {
+        .Malformed { detail } => "the frame could not be read: ${detail}",
+        .UnsupportedVersion { found } => "protocol version ${found} is not supported",
+        .Unauthenticated => "the pairing token was not accepted",
+        .BadRequest { detail } => "the frame is incomplete: ${detail}",
+        .TooLarge { items } => "${items} items is more than one batch may carry",
+        .Busy { detail } => "the daemon is busy: ${detail}",
+        .Internal { detail } => "internal error: ${detail}",
+    }
+}
+
+/// Decode a frame.
+///
+/// A JSON failure becomes [[BridgeError.Malformed]] with the parser's own text; the version check
+/// happens after decoding, so a newer client gets `unsupported_version` rather than `bad_request`
+/// and knows to stop retrying.
+pub fn parse_envelope(text: str) -> Envelope fails { BridgeError } {
+    let envelope: Envelope = try {
+        std.json.decode<Envelope>(text)?
+    } catch {
+        bad => fail BridgeError.Malformed { detail: std.json.Bad.format(bad) },
+    }
+    if envelope.v != PROTOCOL_VERSION {
+        fail BridgeError.UnsupportedVersion { found: envelope.v }
+    }
+    envelope
+}
+
+/// Write a frame. The result is one JSON object with no trailing newline; the transport adds
+/// whatever framing it needs.
+pub fn render_envelope(e: Envelope) -> str {
+    std.json.encode(e)
+}
+
+/// An error frame, ready to send: the code and the message a client can act on.
+pub fn error_envelope(id: str, e: BridgeError) -> Envelope {
+    Envelope {
+        id: id,
+        kind: "error",
+        code: BridgeError.code(e),
+        message: BridgeError.message(e),
+    }
+}
+
+/// The `hello` a daemon answers with: who it is, what it speaks, and whether it considers the caller
+/// paired.
+pub fn hello_envelope(id: str, daemon: str, version: str, paired: bool) -> Envelope {
+    Envelope {
+        id: id,
+        kind: "hello",
+        daemon: daemon,
+        version: version,
+        protocol: PROTOCOL_VERSION,
+        paired: paired,
+    }
+}
+
+/// A status push: what the popup's sparkline and the flow list are drawn from.
+pub fn status_envelope(id: str, speed: u64, queued: u64) -> Envelope {
+    Envelope {
+        id: id,
+        kind: "status",
+        speed: speed,
+        queued: queued,
+    }
+}
+
+/// Validate an `enqueue` against the documented bounds, so the queue never holds a frame the
+/// specification would refuse. Answers the items, or the one reason it will not take them.
+pub fn validate_items(move items: Option<Vec<Item>>) -> Vec<Item> fails { BridgeError } {
+    let .Some(items) = items else {
+        fail BridgeError.BadRequest { detail: "an enqueue carries no items" }
+    }
+    if items.len() > MAX_ITEMS {
+        fail BridgeError.TooLarge { items: items.len() }
+    }
+    if items.len() == 0u64 {
+        fail BridgeError.BadRequest { detail: "an enqueue carries zero items" }
+    }
+    let i: u64 = 0u64
+    while i < items.len() {
+        let item: Item = items[i].clone()
+        if item.url.len == 0u64 {
+            fail BridgeError.BadRequest { detail: "an item has no url" }
+        }
+        if !(std.text.starts_with(item.url, "http://") || std.text.starts_with(item.url, "https://")) {
+            fail BridgeError.BadRequest { detail: "an item url is not http or https" }
+        }
+        if item.url.len > MAX_TEXT {
+            fail BridgeError.BadRequest { detail: "an item url is longer than the limit" }
+        }
+        i = i + 1u64
+    }
+    items
+}
+
+/// The `accepted` answer, with per-item rejections when there are any.
+pub fn accepted_envelope(id: str, batch: str, accepted: u64, rejected: u64, move rejections: Vec<Rejection>) -> Envelope {
+    let detail: Option<Vec<Rejection>> = if rejections.len() == 0u64 { .None } else { .Some(rejections) }
+    Envelope {
+        id: id,
+        kind: "accepted",
+        batch: batch,
+        accepted: accepted,
+        rejected: rejected,
+        rejections: detail,
+    }
+}

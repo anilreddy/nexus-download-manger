@@ -1,0 +1,35 @@
+/// `bloodflow.bridge`: the daemon the browser extension talks to.
+///
+/// Phase 2.48. `browser-extensions/docs/pairing-protocol.md` specifies a bridge between a browser
+/// extension and this application; until now only the extension half existed, so an installed extension
+/// said **Offline / Queueing** and held hand-offs in memory with nowhere to send them. This package is
+/// the other half: it reads the protocol the extension already speaks, answers every frame, and records
+/// what it accepted.
+///
+/// Three properties are the reason it is a package rather than a script:
+///
+/// - **It decides nothing about transfers.** A batch is validated, remembered and acknowledged; what a
+///   download is, how a connection is opened and where bytes land belong to `bloodflow.desktop`,
+///   `bloodflow.net` and `bloodflow.disk`. The one seam for that is named in
+///   `blood/docs/phase2-bridge.md` rather than guessed at here.
+/// - **It is bounded everywhere.** 64 batches, 256 items a batch, 1 MiB a frame, 8 KiB a request head,
+///   one connection at a time. Every bound is a constant with a test, because a daemon that can be made
+///   to grow without one is a daemon that will be.
+/// - **It never writes a secret down.** The pairing token is compared in constant time, only its last
+///   four characters are ever printed, and no header value the extension sends is stored: `auth` is a
+///   description (`hasCookies`), never a cookie.
+///
+/// What is deliberately **not** here: no WebSocket transport (std has no WebSocket, so that transport
+/// would mean hand-writing SHA-1, base64 and frame masking — named as the next phase instead), no
+/// transfer engine, no persistence, no TLS, no IPv6, no logging library, no UI, and no dependency at
+/// all beyond the standard library and the capabilities below. It is a program root, so it has an
+/// `entry`; everything else in `blood/` stays a library.
+Package {
+    name: "bloodflow.bridge"
+    entry: "bloodflow.bridge.main"
+    // Entropy for a pairing token, a loopback listener, the standard streams the browser speaks
+    // through, and the environment that names the port and the token. No file, no clock, no process,
+    // no scheduler: nothing here can write to disk or start a download.
+    caps: [.Env, .Net, .Random, .Stdio]
+    test_caps: [.Env, .Random]
+}

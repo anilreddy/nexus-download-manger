@@ -1,0 +1,167 @@
+/// The bridge's process: which transport to speak, on which pipe, and with which token.
+///
+/// Four modes, because a daemon that is a browser's child and a daemon a person starts from a terminal
+/// are the same program in two postures. `native` is the one the browser launches; `serve` is the one a
+/// person starts while an extension or `curl` is being pointed at the loopback port; `token` prints a
+/// pairing token for the options page; `info` says what this build is and exits, which is what CI runs,
+/// so the whole program is exercised by the ordinary build rather than only by a browser.
+///
+/// Every mode that touches the network needs an explicit token: `serve` mints one when the environment
+/// does not name it, and prints only its hint. There is no mode in which this program accepts hand-offs
+/// without a secret.
+namespace bloodflow.bridge;
+
+/// The version this daemon reports in `hello`. It tracks the workspace toolchain rather than inventing
+/// a second version number for one package.
+pub const VERSION: str = "0.0.30";
+
+/// Everything asked for was done.
+pub const EXIT_OK: u8 = 0u8;
+
+/// The command line asked for something this program does not do.
+pub const EXIT_USAGE: u8 = 2u8;
+
+/// The host refused: a socket that would not bind, entropy that would not answer.
+pub const EXIT_HOST: u8 = 5u8;
+
+/// The program root: the standard streams it speaks through, the environment it reads, and the two host
+/// layers a loopback server needs. Nothing else is asked for, and `caps` in `package.blood` says so.
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Random.Live } {
+        run()
+    }
+}
+
+/// Reads the mode and dispatches. An unknown mode is a usage error, not a default: a daemon that
+/// guessed at a mistyped `--native` would sit on the wrong transport with no way to tell.
+pub fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Random } {
+    let mode: str = argument(0u64, "info")
+    if mode == "info" {
+        return run_info()
+    }
+    if mode == "token" {
+        return run_token()
+    }
+    if mode == "serve" {
+        return run_serve(budget_at(1u64))
+    }
+    if mode == "native" {
+        return run_native(argument(1u64, ""), budget_at(2u64))
+    }
+    std.sys.Stdio.eprintln("bridge: unknown mode ${mode}; use info, token, serve or native")
+    EXIT_USAGE
+}
+
+/// What this build is, and how to point a browser at it. The token is never printed here — only its
+/// hint, which is enough to tell two tokens apart and useless to anyone who reads it.
+pub fn run_info() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let settings: Settings = Settings.from_env()
+    std.sys.Stdio.eprintln("bridge: mode=info name=${DAEMON_NAME} version=${VERSION}")
+    std.sys.Stdio.eprintln("bridge: protocol=${PROTOCOL_VERSION} http=http://127.0.0.1:${settings.port} native=${DAEMON_NAME}")
+    if settings.token.len > 0u64 {
+        std.sys.Stdio.eprintln("bridge: token=set hint=…${token_hint(settings.token)}")
+    } else {
+        std.sys.Stdio.eprintln("bridge: token=unset (serve mints one; sockets refuse everything without it)")
+    }
+    std.sys.Stdio.eprintln("bridge: modes=info|token|serve [budget]|native <origin> [budget]")
+    EXIT_OK
+}
+
+/// Prints a freshly minted token, for the person pasting it into the options page.
+///
+/// The token goes to the standard output because that is what a shell redirects; the warning goes to the
+/// standard error, where it does not end up in the file.
+pub fn run_token() -> u8 needs { std.sys.Stdio, std.sys.Random } {
+    let minted: str = try {
+        mint_token()?
+    } catch {
+        std.os.Errno { .. } => {
+            std.sys.Stdio.eprintln("bridge: the host's entropy service did not answer")
+            return EXIT_HOST
+        }
+    }
+    std.sys.Stdio.eprintln("bridge: pairing token on stdout; treat it as a secret and do not paste it into a ticket")
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.from_vec(std.bytes.of_str(minted))
+    std.sys.Stdio.write_out(bytes.view_of())
+    EXIT_OK
+}
+
+/// The loopback HTTP daemon. A token from the environment is used as given; with none, one is minted and
+/// its hint is printed, so the first run of a fresh daemon is usable.
+pub fn run_serve(budget: u64) -> u8
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Random } {
+    let settings: Settings = Settings.from_env()
+    let token: str = if settings.token.len > 0u64 {
+        settings.token.clone()
+    } else {
+        try {
+            mint_token()?
+        } catch {
+            std.os.Errno { .. } => {
+                std.sys.Stdio.eprintln("bridge: the host's entropy service did not answer")
+                return EXIT_HOST
+            }
+        }
+    }
+    std.sys.Stdio.eprintln("bridge: mode=serve port=${settings.port} tokenHint=…${token_hint(token)}")
+    let started: Daemon = Daemon.new(token, VERSION, settings.port)
+    let served: Daemon = try {
+        serve(started, budget)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("bridge: the loopback listener stopped; nothing was left open")
+            return EXIT_HOST
+        }
+    }
+    std.sys.Stdio.eprintln("bridge: answered ${served.served} requests")
+    EXIT_OK
+}
+
+/// Native messaging: the mode the browser launches with the calling extension's origin.
+///
+/// An origin this build does not accept is refused before a single frame is read, which is the check
+/// that makes `allowed_origins` in the manifest a second line of defence rather than the only one.
+pub fn run_native(origin: str, budget: u64) -> u8
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Random } {
+    if origin.len == 0u64 {
+        std.sys.Stdio.eprintln("bridge: native messaging needs the caller's origin as its first argument")
+        return EXIT_USAGE
+    }
+    if !origin_allowed(origin) {
+        std.sys.Stdio.eprintln("bridge: refused an origin this daemon does not serve")
+        return EXIT_USAGE
+    }
+    std.sys.Stdio.eprintln("bridge: mode=native origin=${origin}")
+    let started: Daemon = Daemon.new("", VERSION, DEFAULT_PORT)
+    let served: Daemon = serve_native(started, budget)
+    std.sys.Stdio.eprintln("bridge: native session ended after ${served.served} answers")
+    EXIT_OK
+}
+
+/// The `index`th argument, or `fallback` when the command line is shorter than that.
+priv fn argument(index: u64, fallback: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.arg(index) {
+        .Some(value) => value,
+        .None => fallback,
+    }
+}
+
+/// The argument at `index` as a count of connections or frames, or 0 — no bound — when it is absent or
+/// not a number. A bound exists for tests and for CI; a person runs the daemon unbounded.
+priv fn budget_at(index: u64) -> u64 needs { std.sys.Env } {
+    let text: str = argument(index, "")
+    if text.len == 0u64 || text.len > 6u64 {
+        return 0u64
+    }
+    let value: u64 = 0u64
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return 0u64
+        }
+        value = value * 10u64 + b.to_u64() - 48u64
+        i = i + 1u64
+    }
+    value
+}

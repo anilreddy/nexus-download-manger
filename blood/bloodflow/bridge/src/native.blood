@@ -1,0 +1,138 @@
+/// Native messaging: the same protocol as the socket, over the pipe the browser opened for us.
+///
+/// This is the primary transport for one reason — there is no token to copy, no port to guess and no
+/// window in which a shared secret sits in a clipboard. The browser launches this process with the
+/// native messaging host manifest installed for `com.bloodflow.daemon`, hands it the calling
+/// extension's origin in `argv[1]`, and from then on the channel belongs to that extension. The
+/// operating system authenticated the channel, so the frames carry no token; the `pair` exchange is the
+/// reverse of the socket's, and this process answers it with a token it generated itself.
+///
+/// The origin is still checked. `allowed_origins` in the manifest is a hint the browser enforces, and a
+/// process that relied on a hint would be trusting the wrong thing: [[origin_allowed]] is the check this
+/// side makes for itself.
+namespace bloodflow.bridge;
+
+/// How many extension origins this daemon will hear out before giving up.
+pub const MAX_ORIGINS: u64 = 16u64;
+
+/// Whether `origin` is a browser extension origin, and the one this daemon was built for when
+/// `BLOODFLOW_EXTENSION_ID` names it.
+///
+/// A native messaging host must be reached through an extension, so the scheme is not optional. When an
+/// id is configured the origin must name exactly that id; when it is not, any extension origin is
+/// accepted, which is the same posture as a manifest that lists a wildcard — and is why the environment
+/// variable exists.
+pub fn origin_allowed(origin: str) -> bool needs { std.sys.Env } {
+    if !std.text.starts_with(origin, "chrome-extension://") {
+        return false
+    }
+    let expected: str = match std.sys.Env.var("BLOODFLOW_EXTENSION_ID") {
+        .Some(found) => found,
+        .None => "",
+    }
+    if expected.len == 0u64 {
+        return origin.len > 19u64
+    }
+    let prefix: str = "chrome-extension://"
+    if origin.len < prefix.len + expected.len {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < expected.len {
+        if origin.byte(prefix.len + i) != expected.byte(i) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Answers one frame, or `.None` when there is nothing to say.
+///
+/// `pair` is the one exchange that only exists on this transport, and it is the reason native messaging
+/// is the default: the daemon mints the token, the extension stores it, and no person ever sees it. The
+/// answer carries a hint — the last four characters — so the options page can show *which* token it
+/// holds without holding the token in a log line.
+pub fn respond(move d: Daemon, payload: str) -> (Option<Envelope>, Daemon)
+    needs { std.sys.Random } {
+    let frame: Envelope = try {
+        parse_envelope(payload)?
+    } catch {
+        err => return (.Some(error_envelope("", err)), Daemon.counted(d)),
+    }
+    if frame.kind == "pair" {
+        let minted: str = try {
+            mint_token()?
+        } catch {
+            std.os.Errno { .. } => return (
+                .Some(error_envelope(frame.id, BridgeError.Internal { detail: "the host has no entropy" })),
+                Daemon.counted(d),
+            ),
+        }
+        let hint: str = token_hint(minted)
+        let answer: Envelope = Envelope {
+            id: frame.id,
+            kind: "paired",
+            token: minted.clone(),
+            token_hint: .Some(hint),
+        }
+        return (.Some(answer), Daemon.retokened(d, minted))
+    }
+    let turn: (Answer, Daemon) = Daemon.take(move d, move frame)
+    let (answer, after) = turn
+    (.Some(answer.frame), after)
+}
+
+/// Reads frames from the standard input and writes answers to the standard output until the peer
+/// closes, a frame is unreadable, or `budget` answers have been written.
+///
+/// A truncated frame or a transport failure ends the session rather than being skipped: a pipe that
+/// lost bytes cannot be resynchronised, and pretending otherwise would answer the wrong frame.
+pub fn serve_native(move d: Daemon, budget: u64) -> Daemon
+    needs { std.sys.Stdio, std.sys.Random } {
+    let reader: Reader = Reader.new()
+    let running: bool = true
+    let state: Daemon = d
+    let written: u64 = 0u64
+    std.sys.Stdio.eprintln("bridge: native messaging on stdin/stdout")
+    while running {
+        let pull: Pull = Reader.next(reader)
+        match pull {
+            .Frame { payload, rest } => {
+                reader = Reader { buf: rest, max: MAX_FRAME }
+                let turn: (Option<Envelope>, Daemon) = respond(move state, payload)
+                let (maybe, after) = turn
+                state = after
+                match maybe {
+                    .Some(frame) => {
+                        let bytes: std.bytes.Bytes = encode(render_envelope(frame))
+                        let sent: bool = try {
+                            std.sys.Stdio.write_out(bytes.view_of())
+                            true
+                        } catch {
+                            std.sys.IoError { .. } => false,
+                        }
+                        if !sent {
+                            running = false
+                        } else {
+                            written = written + 1u64
+                        }
+                    }
+                    .None => {}
+                }
+                if budget > 0u64 && written >= budget {
+                    running = false
+                }
+            }
+            .Eof => {
+                running = false
+            }
+            .Failed { error, rest } => {
+                std.sys.Stdio.eprintln("bridge: ${FrameError.text(error)}")
+                reader = Reader { buf: rest, max: MAX_FRAME }
+                running = false
+            }
+        }
+    }
+    state
+}

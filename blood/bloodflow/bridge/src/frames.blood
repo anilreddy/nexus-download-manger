@@ -1,0 +1,215 @@
+/// The framing both transports share: a 4-byte little-endian length, then that many bytes.
+///
+/// Native messaging writes it on the extension's side of the pipe, and this daemon answers in kind,
+/// so the reader here is the mirror of the one in `browser-extensions/background/bridge.js`. The
+/// header can arrive in pieces and two frames can arrive in one read, so the reader owns a buffer and
+/// hands back whatever is left after a frame; nothing is assumed about how the operating system
+/// chose to split the bytes.
+///
+/// A frame larger than [[MAX_FRAME]] is refused before it is buffered: the length is checked against
+/// the cap the moment its four bytes are whole, so a peer that announces a gigabyte costs four bytes
+/// and one error, not a gigabyte.
+namespace bloodflow.bridge;
+
+/// The header's width, in bytes.
+pub const HEADER: u64 = 4u64;
+
+/// The largest payload either transport accepts, in bytes. The extension caps its own batches well
+/// below this; the number exists so the daemon cannot be made to allocate without a bound.
+pub const MAX_FRAME: u64 = 1048576u64;
+
+/// Why a frame could not be read.
+@derive(std.Eq, Show)
+pub enum FrameError {
+    /// The peer stopped mid-frame: part of the header, or part of the payload.
+    Truncated { want: u64, got: u64 },
+    /// The announced length is past [[MAX_FRAME]].
+    TooLarge { announced: u64 },
+    /// The transport failed under us.
+    Transport { detail: str },
+    /// The payload was not UTF-8, so it cannot be JSON.
+    NotText,
+}
+
+/// A sentence for the trace.
+pub fn FrameError.text(e: FrameError) -> str {
+    match e {
+        .Truncated { want, got } => "the peer closed mid-frame: ${got} of ${want} bytes",
+        .TooLarge { announced } => "a frame announced ${announced} bytes, past the limit",
+        .Transport { detail } => "the transport failed: ${detail}",
+        .NotText => "the frame was not UTF-8 text",
+    }
+}
+
+/// What one read produced: a payload and the bytes after it, a clean end, or a failure.
+pub enum Pull {
+    Frame { payload: str, rest: std.bytes.Bytes },
+    Eof,
+    Failed { error: FrameError, rest: std.bytes.Bytes },
+}
+
+/// The bytes read so far and not yet turned into a frame.
+///
+/// Deliberately not linear: a reader holds no descriptor — it is handed bytes by whoever owns the
+/// stream — so there is nothing here to leak, and a dropped half-read frame is just a dropped
+/// allocation.
+pub struct Reader {
+    pub buf: std.bytes.Bytes,
+    pub max: u64,
+}
+
+/// An empty reader with the standard cap.
+pub fn Reader.new() -> Reader {
+    Reader { buf: std.bytes.Bytes.new(), max: MAX_FRAME }
+}
+
+/// An empty reader with an explicit cap, which is what the tests use.
+pub fn Reader.bounded(max: u64) -> Reader {
+    Reader { buf: std.bytes.Bytes.new(), max: max }
+}
+
+/// How many bytes are buffered and not yet a frame.
+pub fn Reader.held(r: Reader) -> u64 {
+    std.bytes.Bytes.len(r.buf)
+}
+
+/// The four header bytes of a frame that claims `payload_len` bytes.
+pub fn header_of(payload_len: u64) -> std.bytes.Bytes {
+    let head: std.bytes.Bytes = std.bytes.Bytes.with_capacity(HEADER)
+    std.bytes.Bytes.push_u32_le(mut head, payload_len.to_u32())
+    head
+}
+
+/// A whole frame, header first, ready to write to a stream.
+pub fn encode(payload: str) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(HEADER + payload.len)
+    std.bytes.Bytes.push_u32_le(mut out, payload.len.to_u32())
+    std.bytes.Bytes.push_str(mut out, payload)
+    out
+}
+
+/// The length a frame's header announces, or 0 when there are not yet four bytes.
+pub fn announced(r: Reader) -> u64 {
+    if std.bytes.Bytes.len(r.buf) < HEADER {
+        return 0u64
+    }
+    let raw: [u8] = std.bytes.Bytes.view_of(r.buf)
+    raw[0u64].to_u64() | (raw[1u64].to_u64() << 8u64) | (raw[2u64].to_u64() << 16u64)
+        | (raw[3u64].to_u64() << 24u64)
+}
+
+/// Reads from the standard input until a whole frame is buffered, then answers it.
+///
+/// A zero-byte read is end of stream, and where it lands decides the answer: with nothing buffered it
+/// is [[Pull.Eof]], the ordinary way a native messaging pipe closes; with part of a frame buffered it
+/// is a truncation, which is a bug in the peer rather than a farewell.
+pub fn Reader.next(move r: Reader) -> Pull needs { std.sys.Stdio } {
+    let buf: std.bytes.Bytes = r.buf
+    let max: u64 = r.max
+    while std.bytes.Bytes.len(buf) < HEADER {
+        let got: std.Result<u64, std.sys.IoError> = try {
+            std.Result.Ok { value: std.sys.Stdio.read_in(mut buf)? }
+        } catch {
+            err => std.Result.Err { error: err },
+        }
+        match got {
+            .Ok { value } => {
+                if value == 0u64 {
+                    let held: u64 = std.bytes.Bytes.len(buf)
+                    if held == 0u64 {
+                        return Pull.Eof
+                    }
+                    return Pull.Failed {
+                        error: FrameError.Truncated { want: HEADER, got: held },
+                        rest: std.bytes.Bytes.new(),
+                    }
+                }
+            }
+            .Err { .. } => {
+                return Pull.Failed {
+                    error: FrameError.Transport { detail: "stdin" },
+                    rest: std.bytes.Bytes.new(),
+                }
+            }
+        }
+    }
+    let length: u64 = announced(Reader { buf: buf, max: max })
+    if length > max {
+        return Pull.Failed {
+            error: FrameError.TooLarge { announced: length },
+            rest: std.bytes.Bytes.new(),
+        }
+    }
+    let want: u64 = HEADER + length
+    while std.bytes.Bytes.len(buf) < want {
+        let got: std.Result<u64, std.sys.IoError> = try {
+            std.Result.Ok { value: std.sys.Stdio.read_in(mut buf)? }
+        } catch {
+            err => std.Result.Err { error: err },
+        }
+        match got {
+            .Ok { value } => {
+                if value == 0u64 {
+                    return Pull.Failed {
+                        error: FrameError.Truncated { want: want, got: std.bytes.Bytes.len(buf) },
+                        rest: std.bytes.Bytes.new(),
+                    }
+                }
+            }
+            .Err { .. } => {
+                return Pull.Failed {
+                    error: FrameError.Transport { detail: "stdin" },
+                    rest: std.bytes.Bytes.new(),
+                }
+            }
+        }
+    }
+    let payload_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(length)
+    std.bytes.Bytes.push_bytes(mut payload_bytes, std.bytes.Bytes.view_range(buf, HEADER, want))
+    let rest: std.bytes.Bytes = std.bytes.Bytes.with_capacity(
+        std.bytes.Bytes.len(buf) - want,
+    )
+    std.bytes.Bytes.push_bytes(mut rest, std.bytes.Bytes.view_range(buf, want, std.bytes.Bytes.len(buf)))
+    let payload: std.Result<str, std.Malformed> = try {
+        std.Result.Ok { value: std.bytes.Bytes.to_str(payload_bytes)? }
+    } catch {
+        err => std.Result.Err { error: err },
+    }
+    match payload {
+        .Ok { value } => Pull.Frame { payload: value, rest: rest },
+        .Err { .. } => Pull.Failed { error: FrameError.NotText, rest: rest },
+    }
+}
+
+/// The same read over bytes a caller already holds, which is how the tests drive the parser without a
+/// process: `split` answers exactly what `next` would have, minus the reads.
+pub fn split(move r: Reader) -> Pull {
+    if std.bytes.Bytes.len(r.buf) < HEADER {
+        return Pull.Failed {
+            error: FrameError.Truncated { want: HEADER, got: std.bytes.Bytes.len(r.buf) },
+            rest: std.bytes.Bytes.new(),
+        }
+    }
+    let length: u64 = announced(r)
+    if length > r.max {
+        return Pull.Failed {
+            error: FrameError.TooLarge { announced: length },
+            rest: std.bytes.Bytes.new(),
+        }
+    }
+    let want: u64 = HEADER + length
+    if std.bytes.Bytes.len(r.buf) < want {
+        return Pull.Failed {
+            error: FrameError.Truncated { want: want, got: std.bytes.Bytes.len(r.buf) },
+            rest: r.buf,
+        }
+    }
+    let payload_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(length)
+    std.bytes.Bytes.push_bytes(mut payload_bytes, std.bytes.Bytes.view_range(r.buf, HEADER, want))
+    let rest: std.bytes.Bytes = std.bytes.Bytes.with_capacity(std.bytes.Bytes.len(r.buf) - want)
+    std.bytes.Bytes.push_bytes(mut rest, std.bytes.Bytes.view_range(r.buf, want, std.bytes.Bytes.len(r.buf)))
+    match std.bytes.Bytes.to_str(payload_bytes) {
+        .Ok { value } => Pull.Frame { payload: value, rest: rest },
+        .Err { .. } => Pull.Failed { error: FrameError.NotText, rest: rest },
+    }
+}

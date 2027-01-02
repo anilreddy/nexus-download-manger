@@ -1,0 +1,81 @@
+/// The daemon's memory of what it has already accepted: bounded, in memory, and idempotent.
+///
+/// The extension retries. A native messaging port closes when the extension's worker is evicted, an
+/// HTTP client times out, and a person clicks *Send Selected* twice — so the same `batch` id arrives
+/// more than once as a matter of course. The queue is therefore keyed by that id: a `batch` it has
+/// seen is answered with the answer it gave the first time rather than enqueued again, which is what
+/// keeps a hand-off from becoming two downloads.
+///
+/// The bound is [[CAPACITY]] batches, and the oldest is dropped to make room for the newest. Nothing
+/// is written to disk: a daemon that forgot a batch after a restart re-accepts it, which is the cost
+/// of a queue that cannot leak and cannot fill a disk. `docs/phase2-bridge.md` records that trade.
+namespace bloodflow.bridge;
+
+/// How many batches are remembered. Sixty-four is the protocol's number.
+pub const CAPACITY: u64 = 64u64;
+
+/// One accepted batch, as much as an answer or a status push needs.
+@derive(std.Eq, Show)
+pub struct Stored {
+    pub batch: str = "",
+    pub accepted: u64 = 0u64,
+    pub rejected: u64 = 0u64,
+    pub items: u64 = 0u64,
+}
+
+/// The remembered batches, newest last.
+pub struct Queue {
+    pub batches: Vec<Stored>,
+    pub limit: u64,
+}
+
+/// An empty queue at the protocol's bound.
+pub fn Queue.empty() -> Queue {
+    Queue { batches: Vec.new(), limit: CAPACITY }
+}
+
+/// An empty queue with an explicit bound, which is what a test uses to exercise eviction.
+pub fn Queue.bounded(limit: u64) -> Queue {
+    Queue { batches: Vec.new(), limit: limit }
+}
+
+/// How many batches are held.
+pub fn Queue.len(q: Queue) -> u64 {
+    q.batches.len()
+}
+
+/// Whether the queue is at its bound, which is the one condition the protocol answers `busy` for.
+pub fn Queue.full(q: Queue) -> bool {
+    q.batches.len() >= q.limit
+}
+
+/// What this daemon answered the first time it saw `batch`, if it has seen it.
+pub fn Queue.seen(q: Queue, batch: str) -> Option<Stored> {
+    let i: u64 = 0u64
+    while i < q.batches.len() {
+        let entry: Stored = q.batches[i].clone()
+        if entry.batch == batch {
+            return .Some(entry)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// `q` with `entry` remembered, dropping the oldest batch when the bound is reached.
+///
+/// `q` is a read borrow, so a caller keeps its own value and simply takes the new one: the queue is a
+/// value that flows forward, which is the same shape the rest of the workspace uses for state.
+pub fn Queue.remember(q: Queue, move entry: Stored) -> Queue {
+    let room: u64 = q.limit
+    let held: u64 = q.batches.len()
+    let drop_first: u64 = if held + 1u64 > room { held + 1u64 - room } else { 0u64 }
+    let kept: Vec<Stored> = Vec.new()
+    let i: u64 = drop_first
+    while i < held {
+        kept.push(q.batches[i].clone())
+        i = i + 1u64
+    }
+    kept.push(move entry)
+    Queue { batches: kept, limit: room }
+}

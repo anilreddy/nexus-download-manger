@@ -1,0 +1,391 @@
+/// The bridge, tested without a socket, a pipe or a browser.
+///
+/// Everything the daemon decides is reachable as a value: a frame is parsed from text, a batch is
+/// validated from a decoded envelope, a request is answered from three strings, and a queue is a value
+/// that flows forward. So the interesting behaviour — what is refused, what is idempotent, what an
+/// unpaired caller learns — is tested here with no host at all, on three runners, and the socket and
+/// the pipe are left with nothing to decide.
+///
+/// What these tests cannot prove is stated in `blood/docs/phase2-bridge.md`: that a real browser's
+/// `chrome.runtime.connectNative` reaches this loop, that a real extension's `fetch` is answered by the
+/// listener, and that the token a person copies from `token` is the token `serve` accepts. Those need a
+/// browser and a desktop session, which CI does not have.
+namespace bloodflow.bridge;
+
+/// A token shaped exactly like a minted one, so a test that needs a secret has a secret.
+priv const TEST_TOKEN: str = "9f4c1d2e3a5b60718293a4b5c6d7e8f90a1b2c3d";
+
+/// `text` as the bytes a socket would have carried.
+priv fn bytes_of(text: str) -> std.bytes.Bytes {
+    std.bytes.Bytes.from_vec(std.bytes.of_str(text))
+}
+
+/// One whole request, built the way a client builds it.
+priv fn request_to(path: str, body: str, bearer: str) -> Request {
+    Request { method: "POST", path: path, body: body, bearer: bearer }
+}
+
+/// An `enqueue` body naming one batch and one item.
+priv fn enqueue_body(batch: str, url: str) -> str {
+    let out: str = std.text.with_capacity(256u64)
+    out.push("{\"v\":1,\"id\":\"req-1\",\"type\":\"enqueue\",\"batch\":\"")
+    out.push(batch)
+    out.push("\",\"items\":[{\"url\":\"")
+    out.push(url)
+    out.push("\",\"filename\":\"a.zip\",\"category\":\"archives\"}]}")
+    out
+}
+
+test "a hello frame decodes, and an unknown key is skipped" {
+    let frame: Envelope = parse_envelope(
+        "{\"v\":1,\"id\":\"r1\",\"type\":\"hello\",\"client\":\"bloodflow-capture\",\"extra\":[1,2]}",
+    )?
+    assert frame.kind == "hello"
+    assert frame.id == "r1"
+    assert frame.client == "bloodflow-capture"
+}
+
+test "a frame from a newer protocol is unsupported_version, not bad_request" {
+    let outcome: std.Result<Envelope, BridgeError> = try {
+        std.Result.Ok { value: parse_envelope("{\"v\":2,\"type\":\"hello\"}")? }
+    } catch {
+        err => std.Result.Err { error: err },
+    }
+    match outcome {
+        .Ok { .. } => assert false,
+        .Err { error } => {
+            assert BridgeError.code(error) == "unsupported_version"
+            assert BridgeError.code(BridgeError.Malformed { detail: "x" }) == "bad_request"
+            assert BridgeError.code(BridgeError.Unauthenticated) == "unauthenticated"
+            assert BridgeError.code(BridgeError.TooLarge { items: 1u64 }) == "too_large"
+            assert BridgeError.code(BridgeError.Busy { detail: "x" }) == "busy"
+            assert BridgeError.code(BridgeError.Internal { detail: "x" }) == "internal"
+        }
+    }
+}
+
+test "an envelope written by this daemon is one this daemon reads back" {
+    let hello: Envelope = hello_envelope("r7", DAEMON_NAME, VERSION, true)
+    let text: str = render_envelope(hello)
+    assert std.text.contains(text, "\"type\":\"hello\"")
+    assert std.text.contains(text, "\"daemon\":\"bloodflowd\"")
+    let back: Envelope = parse_envelope(text)?
+    assert back.kind == "hello"
+    assert back.protocol == PROTOCOL_VERSION
+}
+
+test "a batch is refused for each of the documented reasons" {
+    let empty: std.Result<Vec<Item>, BridgeError> = try {
+        std.Result.Ok { value: validate_items(.None)? }
+    } catch {
+        err => std.Result.Err { error: err },
+    }
+    match empty {
+        .Ok { .. } => assert false,
+        .Err { error } => assert BridgeError.code(error) == "bad_request",
+    }
+
+    let no_url: std.Result<Vec<Item>, BridgeError> = try {
+        std.Result.Ok { value: validate_items(.Some([Item { filename: "a.zip" }]))? }
+    } catch {
+        err => std.Result.Err { error: err },
+    }
+    match no_url {
+        .Ok { .. } => assert false,
+        .Err { error } => assert BridgeError.code(error) == "bad_request",
+    }
+
+    let not_http: std.Result<Vec<Item>, BridgeError> = try {
+        std.Result.Ok { value: validate_items(.Some([Item { url: "file:///etc/passwd" }]))? }
+    } catch {
+        err => std.Result.Err { error: err },
+    }
+    match not_http {
+        .Ok { .. } => assert false,
+        .Err { error } => assert BridgeError.code(error) == "bad_request",
+    }
+
+    let accepted: Vec<Item> = validate_items(.Some([Item { url: "https://example.org/a.zip" }]))?
+    assert accepted.len() == 1u64
+}
+
+test "more items than one batch may carry is too_large" {
+    let items: Vec<Item> = Vec.new()
+    let i: u64 = 0u64
+    while i < 257u64 {
+        items.push(Item { url: "https://example.org/a.zip" })
+        i = i + 1u64
+    }
+    let outcome: std.Result<Vec<Item>, BridgeError> = try {
+        std.Result.Ok { value: validate_items(.Some(items))? }
+    } catch {
+        err => std.Result.Err { error: err },
+    }
+    match outcome {
+        .Ok { .. } => assert false,
+        .Err { error } => assert BridgeError.code(error) == "too_large",
+    }
+}
+
+test "a frame is four little-endian bytes of length and then exactly that payload" {
+    let bytes: std.bytes.Bytes = encode("hello")
+    assert std.bytes.Bytes.len(bytes) == 9u64
+    assert std.bytes.Bytes.byte(bytes, 0u64) == 5u8
+    assert std.bytes.Bytes.byte(bytes, 1u64) == 0u8
+    let pull: Pull = split(Reader { buf: bytes, max: MAX_FRAME })
+    match pull {
+        .Frame { payload, rest } => {
+            assert payload == "hello"
+            assert std.bytes.Bytes.len(rest) == 0u64
+        }
+        .Eof => assert false,
+        .Failed { error, rest } => {
+            assert false
+        }
+    }
+}
+
+test "two frames in one read are two frames, in order" {
+    let both: std.bytes.Bytes = encode("one")
+    let second: std.bytes.Bytes = encode("two")
+    std.bytes.Bytes.push_bytes(mut both, second.view_of())
+    let first: Pull = split(Reader { buf: both, max: MAX_FRAME })
+    match first {
+        .Frame { payload, rest } => {
+            assert payload == "one"
+            let again: Pull = split(Reader { buf: rest, max: MAX_FRAME })
+            match again {
+                .Frame { payload, rest } => {
+                    assert payload == "two"
+                    assert std.bytes.Bytes.len(rest) == 0u64
+                }
+                .Eof => assert false,
+                .Failed { .. } => assert false,
+            }
+        }
+        .Eof => assert false,
+        .Failed { .. } => assert false,
+    }
+}
+
+test "a frame cut short is a truncation, and a length past the cap is refused unread" {
+    let short: std.bytes.Bytes = encode("hello")
+    std.bytes.Bytes.truncate(mut short, 7u64)
+    let cut: Pull = split(Reader { buf: short, max: MAX_FRAME })
+    match cut {
+        .Frame { .. } => assert false,
+        .Eof => assert false,
+        .Failed { error, .. } => match error {
+            .Truncated { want, got } => {
+                assert want == 9u64
+                assert got == 7u64
+            }
+            .TooLarge { .. } => assert false,
+            .Transport { .. } => assert false,
+            .NotText => assert false,
+        },
+    }
+
+    let huge: std.bytes.Bytes = header_of(MAX_FRAME + 1u64)
+    let refused: Pull = split(Reader { buf: huge, max: MAX_FRAME })
+    match refused {
+        .Frame { .. } => assert false,
+        .Eof => assert false,
+        .Failed { error, .. } => match error {
+            .TooLarge { announced } => assert announced == MAX_FRAME + 1u64,
+            .Truncated { .. } => assert false,
+            .Transport { .. } => assert false,
+            .NotText => assert false,
+        },
+    }
+}
+
+test "a token matches only itself, and the comparison does not stop at the first difference" {
+    assert token_matches(TEST_TOKEN, TEST_TOKEN.clone())
+    assert !token_matches(TEST_TOKEN, "9f4c1d2e3a5b60718293a4b5c6d7e8f90a1b2c3e")
+    assert !token_matches(TEST_TOKEN, "9f4c")
+    assert !token_matches(TEST_TOKEN, "${TEST_TOKEN}0")
+    assert !token_matches(TEST_TOKEN, "")
+}
+
+test "a minted token is forty-eight hex characters and its hint is the last four" {
+    provide { std.sys.Random.Fixed } {
+        let minted: str = mint_token()?
+        assert minted.len == TOKEN_HEX
+        assert token_well_formed(minted)
+        assert token_hint(minted).len == HINT_CHARS
+        assert !token_well_formed("9F4C1D2E3A5B60718293A4B5C6D7E8F90A1B2C3D")
+        assert !token_well_formed("short")
+    }
+}
+
+test "a request head is found, its length read, and its bearer kept" {
+    let raw: std.bytes.Bytes = bytes_of(
+        "POST /v1/enqueue HTTP/1.1\r\nHost: 127.0.0.1:47821\r\nAuthorization: Bearer abc123\r\nContent-Length: 2\r\n\r\n{}",
+    )
+    let bytes: [u8] = std.bytes.Bytes.view_of(raw)
+    let head: u64 = match head_end(bytes) {
+        .Some(at) => at,
+        .None => {
+            assert false
+            0u64
+        }
+    }
+    assert content_length(bytes, head)? == 2u64
+    assert bearer_of(bytes, head)? == "abc123"
+    let request: Request = parse(bytes, head, 2u64)?
+    assert request.method == "POST"
+    assert request.path == "/v1/enqueue"
+    assert request.body == "{}"
+    assert request.bearer == "abc123"
+}
+
+test "a request with no body length, or two that disagree, is read as it was sent" {
+    let raw: std.bytes.Bytes = bytes_of("GET /v1/status HTTP/1.1\r\nHost: x\r\n\r\n")
+    let bytes: [u8] = std.bytes.Bytes.view_of(raw)
+    let head: u64 = match head_end(bytes) {
+        .Some(at) => at,
+        .None => {
+            assert false
+            0u64
+        }
+    }
+    assert content_length(bytes, head)? == 0u64
+    assert bearer_of(bytes, head)? == ""
+    let request: Request = parse(bytes, head, 0u64)?
+    assert request.method == "GET"
+    assert request.body == ""
+
+    let twice: std.bytes.Bytes = bytes_of(
+        "POST /v1/enqueue HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\n{}",
+    )
+    let twice_bytes: [u8] = std.bytes.Bytes.view_of(twice)
+    let twice_head: u64 = match head_end(twice_bytes) {
+        .Some(at) => at,
+        .None => 0u64,
+    }
+    let outcome: std.Result<u64, HttpError> = try {
+        std.Result.Ok { value: content_length(twice_bytes, twice_head)? }
+    } catch {
+        err => std.Result.Err { error: err },
+    }
+    match outcome {
+        .Ok { .. } => assert false,
+        .Err { error } => match error {
+            .Malformed { .. } => assert true,
+            .Closed => assert false,
+            .HeadTooLarge => assert false,
+            .BodyTooLarge { .. } => assert false,
+        },
+    }
+}
+
+test "an unpaired caller is refused, and the refusal names nothing it sent" {
+    let started: Daemon = Daemon.bounded(TEST_TOKEN, VERSION, DEFAULT_PORT, 4u64)
+    let turn: (Answer, Daemon) = Daemon.handle(
+        move started, request_to("/v1/enqueue", enqueue_body("b-1", "https://example.org/a.zip"), "guess"),
+    )
+    let (answer, after) = turn
+    assert answer.status == Status.Unauthorized
+    assert std.text.contains(render_envelope(answer.frame), "unauthenticated")
+    assert !std.text.contains(render_envelope(answer.frame), "guess")
+    assert Queue.len(after.queue) == 0u64
+}
+
+test "a paired enqueue is accepted once, and the repeat is the first answer" {
+    let started: Daemon = Daemon.bounded(TEST_TOKEN, VERSION, DEFAULT_PORT, 4u64)
+    let body: str = enqueue_body("b-1", "https://example.org/tool-1.4.AppImage")
+    let first: (Answer, Daemon) = Daemon.handle(
+        move started, request_to("/v1/enqueue", body, TEST_TOKEN),
+    )
+    let (answer, after) = first
+    assert answer.status == Status.Accepted
+    assert Queue.len(after.queue) == 1u64
+    assert after.served == 1u64
+
+    let again: (Answer, Daemon) = Daemon.handle(
+        move after, request_to("/v1/enqueue", body, TEST_TOKEN),
+    )
+    let (repeat, twice) = again
+    assert repeat.status == Status.Accepted
+    assert Queue.len(twice.queue) == 1u64
+    assert std.text.contains(render_envelope(repeat.frame), "\"batch\":\"b-1\"")
+}
+
+test "a status request says zero speed and the depth the queue actually has" {
+    let started: Daemon = Daemon.bounded(TEST_TOKEN, VERSION, DEFAULT_PORT, 4u64)
+    let accepted: (Answer, Daemon) = Daemon.handle(
+        move started, request_to("/v1/enqueue", enqueue_body("b-9", "https://example.org/a.zip"), TEST_TOKEN),
+    )
+    let (answer, after) = accepted
+    let status: Answer = Daemon.status(after, "s-1")
+    let text: str = render_envelope(status.frame)
+    assert std.text.contains(text, "\"type\":\"status\"")
+    assert std.text.contains(text, "\"speed\":0")
+    assert std.text.contains(text, "\"queued\":1")
+}
+
+test "an unknown path and an unknown type are both answered, never ignored" {
+    let started: Daemon = Daemon.bounded(TEST_TOKEN, VERSION, DEFAULT_PORT, 4u64)
+    let unknown: (Answer, Daemon) = Daemon.handle(
+        move started, request_to("/v1/nope", "{}", TEST_TOKEN),
+    )
+    let (path_answer, after) = unknown
+    assert path_answer.status == Status.BadRequest
+    assert std.text.contains(render_envelope(path_answer.frame), "no such path")
+
+    let started_again: Daemon = Daemon.bounded(TEST_TOKEN, VERSION, DEFAULT_PORT, 4u64)
+    let typo: (Answer, Daemon) = Daemon.handle(
+        move started_again,
+        request_to("/v1/enqueue", "{\"v\":1,\"id\":\"r\",\"type\":\"enquue\",\"batch\":\"b\"}", TEST_TOKEN),
+    )
+    let (type_answer, twice) = typo
+    assert type_answer.status == Status.BadRequest
+    assert std.text.contains(render_envelope(type_answer.frame), "unknown message type")
+}
+
+test "the queue drops the oldest batch when its bound is reached" {
+    let small: Queue = Queue.bounded(2u64)
+    let filled: Queue = Queue.remember(small, Stored { batch: "a", accepted: 1u64, rejected: 0u64, items: 1u64 })
+    let fuller: Queue = Queue.remember(filled, Stored { batch: "b", accepted: 2u64, rejected: 0u64, items: 2u64 })
+    let full: Queue = Queue.remember(fuller, Stored { batch: "c", accepted: 3u64, rejected: 0u64, items: 3u64 })
+    assert Queue.len(full) == 2u64
+    assert Queue.full(full)
+    assert Queue.seen(full, "a") == .None
+    assert Queue.seen(full, "b") == .Some(Stored { batch: "b", accepted: 2u64, rejected: 0u64, items: 2u64 })
+    assert Queue.seen(full, "c") == .Some(Stored { batch: "c", accepted: 3u64, rejected: 0u64, items: 3u64 })
+}
+
+test "a port is a decimal in range, and anything else is the default" {
+    assert parse_port("47821") == .Some(47821u16)
+    assert parse_port("1") == .Some(1u16)
+    assert parse_port("65535") == .Some(65535u16)
+    assert parse_port("0") == .None
+    assert parse_port("65536") == .None
+    assert parse_port("12a") == .None
+    assert parse_port("") == .None
+    assert parse_port("00047821") == .None
+}
+
+test "an environment with no token configures a daemon that refuses every socket request" {
+    provide { std.sys.Env.Empty } {
+        let settings: Settings = Settings.from_env()
+        assert settings.port == DEFAULT_PORT
+        assert settings.token.len == 0u64
+        let started: Daemon = Daemon.new(settings.token, VERSION, settings.port)
+        let turn: (Answer, Daemon) = Daemon.handle(
+            move started, request_to("/v1/status", "", ""),
+        )
+        let (answer, after) = turn
+        assert answer.status == Status.Unauthorized
+    }
+}
+
+test "an extension origin is required for native messaging" {
+    provide { std.sys.Env.Empty } {
+        assert origin_allowed("chrome-extension://abcdefghijklmnopabcdefghijklmnop/")
+        assert !origin_allowed("https://example.org/")
+        assert !origin_allowed("chrome-extension://")
+        assert !origin_allowed("")
+    }
+}
