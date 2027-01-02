@@ -1,0 +1,243 @@
+/// The queue on disk, through the file: save, load, recover, and refuse.
+namespace bloodflow.desktop;
+
+/// The creation stamp every queue entry in these tests carries, and the completion stamp.
+priv const QF_CREATED_MS: u64 = 1767360000000u64;
+priv const QF_DONE_MS: u64 = 1767360001000u64;
+
+/// A directory this test owns: `<host temp>/<name>`, empty, removed when the test ends.
+priv fn qf_room(name: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let room: str = std.path.join(std.sys.temp_dir(), name)
+    std.sys.Fs.remove_tree(room)?
+    std.sys.Fs.make_dir_all(room)?
+    room
+}
+
+/// Saves `c` at `path`, or a failed assertion.
+priv fn qf_save(c: Controller, path: str) needs { std.sys.Fs } {
+    let saved: bool = try {
+        QueueFile.save(c, path)?
+        true
+    } catch {
+        err => {
+            let detail: str = bloodflow.disk.DiskError.text(err)
+            assert detail.len > 0u64
+            false
+        }
+    }
+    assert saved
+}
+
+/// Writes `text` at `path`, or a failed assertion.
+priv fn qf_write(text: str, path: str) needs { std.sys.Fs } {
+    let payload: [u8] = text
+    let written: bool = try {
+        bloodflow.disk.create_empty(path)?
+        let _ = bloodflow.disk.append_bytes(path, payload)?
+        true
+    } catch {
+        err => {
+            let detail: str = bloodflow.disk.DiskError.text(err)
+            assert detail.len > 0u64
+            false
+        }
+    }
+    assert written
+}
+
+/// Two entries, as a queue holds them: one still moving, one finished.
+priv fn qf_entries(room: str) -> Vec<Entry> {
+    let entries: Vec<Entry> = Vec.new()
+    entries.push(Entry {
+        id: 1u64,
+        url: "http://127.0.0.1:9/first.bin",
+        directory: room.clone(),
+        filename: "first.bin",
+        status: bloodflow.ui.Status.Downloading,
+        written: 89u64,
+        expected: .Some(896u64),
+        error: .None,
+        order: 0u64,
+        created_ms: QF_CREATED_MS,
+        completed_ms: .None,
+    })
+    entries.push(Entry {
+        id: 2u64,
+        url: "http://127.0.0.1:9/second.bin",
+        directory: room.clone(),
+        filename: "second.bin",
+        status: bloodflow.ui.Status.Completed,
+        written: 896u64,
+        expected: .Some(896u64),
+        error: .None,
+        order: 1u64,
+        created_ms: QF_CREATED_MS,
+        completed_ms: .Some(QF_DONE_MS),
+    })
+    entries
+}
+
+test "the queue survives a save and a load, record for record" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let room: str = qf_room("bloodflow-queue-roundtrip")?
+        defer { let _ = (try std.sys.Fs.remove_tree(room.clone())).ok() }
+        let path: str = std.path.join(room.clone(), "queue")
+        let settings: Settings = Settings.defaults(room.clone())
+        let saved: Controller = Controller.restore(settings, qf_entries(room.clone()))
+        qf_save(saved, path.clone())
+
+        let loaded: Loaded = QueueFile.load(path.clone())
+        assert loaded.refused == 0u64
+        assert loaded.records.len() == 2u64
+        assert loaded.records[0].id == 1u64
+        assert loaded.records[0].state is bloodflow.storage.QueueState.Downloading
+        assert loaded.records[0].written == 89u64
+        assert loaded.records[0].expected == .Some(896u64)
+        assert loaded.records[0].created_ms == QF_CREATED_MS
+        assert loaded.records[1].id == 2u64
+        assert loaded.records[1].state is bloodflow.storage.QueueState.Completed
+        assert loaded.records[1].completed_ms == .Some(QF_DONE_MS)
+
+        let recovered: Recovered = QueueFile.recover(path.clone(), settings)
+        assert recovered.refused == 0u64
+        assert recovered.controller.entries.len() == 2u64
+        assert recovered.controller.entries[0].status is bloodflow.ui.Status.Paused
+        assert recovered.controller.entries[0].written == 89u64
+        assert recovered.controller.entries[0].expected == .Some(896u64)
+        assert recovered.controller.entries[0].created_ms == QF_CREATED_MS
+        assert recovered.controller.entries[1].status is bloodflow.ui.Status.Completed
+        assert recovered.controller.entries[1].completed_ms == .Some(QF_DONE_MS)
+        assert recovered.controller.next_id == 3u64
+
+        // A download added after a restart is numbered after the recovered ones.
+        let added: Added =
+            Controller.add(recovered.controller, "http://127.0.0.1:9/third.bin", QF_CREATED_MS)
+        match added {
+            .Queued { id, controller } => {
+                assert id == 3u64
+                assert controller.entries.len() == 3u64
+            },
+            .Refused { .. } => assert false,
+        }
+    }
+}
+
+test "a missing queue file is an empty queue, not an error" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let room: str = qf_room("bloodflow-queue-missing")?
+        defer { let _ = (try std.sys.Fs.remove_tree(room.clone())).ok() }
+        let path: str = std.path.join(room.clone(), "queue")
+        let loaded: Loaded = QueueFile.load(path.clone())
+        assert loaded.refused == 0u64
+        assert loaded.records.len() == 0u64
+        let settings: Settings = Settings.defaults(room.clone())
+        let recovered: Recovered = QueueFile.recover(path, settings)
+        assert recovered.refused == 0u64
+        assert recovered.controller.entries.len() == 0u64
+        assert recovered.controller.next_id == 1u64
+    }
+}
+
+test "a corrupt record is refused and the record beside it still recovers" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let room: str = qf_room("bloodflow-queue-corrupt")?
+        defer { let _ = (try std.sys.Fs.remove_tree(room.clone())).ok() }
+        let path: str = std.path.join(room.clone(), "queue")
+        let entries: Vec<Entry> = qf_entries(room.clone())
+        let good: bloodflow.storage.QueueRecord = QueueRecord.of(entries[0])
+        let text: str = std.text.with_capacity(512u64)
+        text.push(bloodflow.storage.QUEUE_BANNER)
+        text.push("\n")
+        text.push(bloodflow.storage.QueueRecord.encode(good))
+        text.push("\n")
+        text.push("id=2\nurl=http://127.0.0.1:9/broken.bin\ndirectory=/tmp/x\nfilename=broken.bin\nstatus=not-a-state\nwritten=0\norder=1\ncreated_ms=1767360000000\n")
+        qf_write(text, path.clone())
+
+        let loaded: Loaded = QueueFile.load(path.clone())
+        assert loaded.records.len() == 1u64
+        assert loaded.records[0].id == 1u64
+        assert loaded.refused == 1u64
+        let settings: Settings = Settings.defaults(room.clone())
+        let recovered: Recovered = QueueFile.recover(path, settings)
+        assert recovered.refused == 1u64
+        assert recovered.controller.entries.len() == 1u64
+        assert recovered.controller.entries[0].id == 1u64
+        assert recovered.controller.entries[0].status is bloodflow.ui.Status.Paused
+    }
+}
+
+test "a file with the wrong banner recovers nothing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let room: str = qf_room("bloodflow-queue-banner")?
+        defer { let _ = (try std.sys.Fs.remove_tree(room.clone())).ok() }
+        let path: str = std.path.join(room.clone(), "queue")
+        qf_write("bloodflow-queue-v2\nid=1\n", path.clone())
+        let settings: Settings = Settings.defaults(room.clone())
+        let recovered: Recovered = QueueFile.recover(path, settings)
+        assert recovered.refused == 1u64
+        assert recovered.controller.entries.len() == 0u64
+    }
+}
+
+test "the queue file lives beside the settings file, under the home directory" {
+    assert QueueFile.path("/home/anil") == "/home/anil/.config/bloodflow/queue"
+    assert QueueFile.path("") == ""
+    assert Settings.path("/home/anil") == "/home/anil/.config/bloodflow/settings"
+    assert Settings.path("") == ""
+    assert Settings.default_directory("/home/anil", "") == "/home/anil/Downloads"
+    assert Settings.default_directory("/home/anil", "/media/downloads") == "/media/downloads"
+    assert Settings.default_directory("", "") == ""
+    assert Settings.clamp_concurrent(0u64) == 1u64
+    assert Settings.clamp_concurrent(3u64) == 3u64
+    assert Settings.clamp_concurrent(9u64) == 5u64
+}
+
+test "a confirmed delete removes the published file and keeps the staging file alone" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let room: str = qf_room("bloodflow-queue-delete")?
+        defer { let _ = (try std.sys.Fs.remove_tree(room.clone())).ok() }
+        let settings: Settings = Settings.defaults(room.clone())
+        let entries: Vec<Entry> = qf_entries(room.clone())
+        let c: Controller = Controller.restore(settings, entries)
+        let published: str = std.path.join(room.clone(), "second.bin")
+        let staging: str = std.path.join(room.clone(), "second.bin.bloodflow-part")
+        qf_write("published bytes", published.clone())
+        qf_write("staged bytes", staging.clone())
+
+        let gone: Controller = Controller.delete_downloaded(c, 2u64)
+        assert gone.entries.len() == 1u64
+        assert gone.entries[0].id == 1u64
+        let found: bool = try {
+            std.sys.Fs.exists(published.clone())?
+        } catch {
+            std.sys.IoError { .. } => true,
+        }
+        assert !found
+        let staged_found: bool = try {
+            std.sys.Fs.exists(staging.clone())?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert staged_found
+
+        // A plain remove never deletes the published file.
+        let kept: Controller = Controller.remove(gone, 1u64)
+        assert kept.entries.len() == 0u64
+    }
+}
+
+test "a save creates the directory that is not there yet" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let room: str = qf_room("bloodflow-queue-mkdir")?
+        defer { let _ = (try std.sys.Fs.remove_tree(room.clone())).ok() }
+        let nested: str = std.path.join(room.clone(), "config/bloodflow")
+        let path: str = std.path.join(nested.clone(), "queue")
+        let settings: Settings = Settings.defaults(room.clone())
+        let saved: Controller = Controller.restore(settings, qf_entries(room.clone()))
+        qf_save(saved, path.clone())
+
+        let loaded: Loaded = QueueFile.load(path)
+        assert loaded.refused == 0u64
+        assert loaded.records.len() == 2u64
+    }
+}

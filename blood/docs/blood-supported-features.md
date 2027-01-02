@@ -52,6 +52,21 @@ is a value the code returns rather than a silent failure.
 - `416` keeps the partial and reports `range_not_satisfiable` rather than destroying bytes.
 - A changed validator refuses the continuation with `recovery_refused` / `resource_changed`.
 
+### Running the queue (shell and app)
+
+- The shipped app and the shell provide the file storage sink, so the controller's
+  `start` / `complete` work from a real binary (`phase2-http-wiring.md`).
+- A queue pump drives queued downloads through `start` → `complete`, in queue order
+  under `max_concurrent`, and takes the resumed pair where a recovery record exists.
+- The shell's Start, Pause (queued rows), Cancel, Remove, Retry and ClearCompleted act
+  on the queue; the add dialog queues a typed URL and surfaces the engine's refusal;
+  removing a finished download asks first and only then deletes the published file.
+- The queue persists at `$HOME/.config/bloodflow/queue` (`bloodflow-queue-v1`, one
+  `key=value` record per download) and recovers on startup with incomplete downloads
+  restored to Paused, never auto-started; corrupt records are refused, never fatal.
+- Settings load at startup (saved file, else defaults from the configuration) and save
+  when they change.
+
 ### Failing safely
 
 - `404` is `NotFound`; other non-2xx is `StatusRejected` with the code and reason.
@@ -68,9 +83,12 @@ is a value the code returns rather than a silent failure.
   verb and no state in which a live exchange waits.
 - **Cancellation.** `bloodflow.wire.ResponseStream.close` and `bloodflow.runtime.ShutdownCoordinator` exist
   and are tested; there is no cancel handle attached to a download in flight.
-- **Queue and scheduling.** The models exist (`bloodflow.http` collection, priority, ordering;
-  `bloodflow.engine.memory` state), and the pipeline drives the *mock* transport through them. The real
-  network engine is not wired to them.
+- **Queue and scheduling.** The desktop queue is wired to the real engine: the pump in
+  `bloodflow.desktop` drives queued downloads through `start` → `complete` (and the resumed
+  pair where a recovery record exists), in queue order under `max_concurrent`, and the shell
+  acts on it (`phase2-http-wiring.md`). The models (`bloodflow.http` collection, priority,
+  ordering; `bloodflow.engine.memory` state) still drive the *mock* transport through the
+  pipeline, and the real network engine is not wired to them.
 - **Integrity.** Length is verified; no checksum is computed, so no hash is claimed anywhere.
 - **Progress reporting to a caller.** A completed or failed `DownloadResult` carries the accounting;
   there is no live event stream from the download member (the event models live in `bloodflow.http`).

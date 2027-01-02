@@ -1,0 +1,79 @@
+/// The rate sampler's arithmetic, without a clock: every answer is checked against hand-computed
+/// numbers, including the saturating edges.
+namespace bloodflow.download;
+
+test "a rate is bytes per second over the elapsed time" {
+    // 8_000 bytes in 1_000_000 ns (1 ms) is 8_000_000 bytes per second.
+    let sample: RateSample = sample_rate(8_000u64, 1_000_000u64, .None)
+    assert sample.rate_bps == 8_000_000u64
+    assert sample.elapsed_ns == 1_000_000u64
+    assert sample.eta_ms is .None
+}
+
+test "no elapsed time means no rate and no estimate" {
+    let sample: RateSample = sample_rate(8_000u64, 0u64, .Some(16_000u64))
+    assert sample.rate_bps == 0u64
+    assert sample.eta_ms is .None
+}
+
+test "no bytes means no rate and no estimate" {
+    let sample: RateSample = sample_rate(0u64, 1_000_000u64, .Some(16_000u64))
+    assert sample.rate_bps == 0u64
+    assert sample.eta_ms is .None
+}
+
+test "an estimate divides the remaining bytes by the measured rate" {
+    // 8_000 bytes in 1 ms is 8_000_000 B/s; 8_000 bytes remain, so 1 ms is left.
+    let sample: RateSample = sample_rate(8_000u64, 1_000_000u64, .Some(16_000u64))
+    assert sample.rate_bps == 8_000_000u64
+    assert sample.eta_ms == .Some(1u64)
+}
+
+test "an unknown total means no estimate however fast the transfer is" {
+    let sample: RateSample = sample_rate(8_000u64, 1_000_000u64, .None)
+    assert sample.rate_bps == 8_000_000u64
+    assert sample.eta_ms is .None
+}
+
+test "a finished transfer means no estimate" {
+    let sample: RateSample = sample_rate(16_000u64, 2_000_000u64, .Some(16_000u64))
+    assert sample.rate_bps == 8_000_000u64
+    assert sample.eta_ms is .None
+}
+
+test "a rate that would overflow saturates instead of wrapping" {
+    let sample: RateSample = sample_rate(U64_MAX, 1u64, .None)
+    assert sample.rate_bps == U64_MAX
+}
+
+test "an estimate that would overflow saturates instead of wrapping" {
+    // One byte in a nanosecond is a billion bytes per second; the whole of u64 remains.
+    let sample: RateSample = sample_rate(1u64, 1u64, .Some(U64_MAX))
+    assert sample.rate_bps == 1_000_000_000u64
+    assert sample.eta_ms == .Some(U64_MAX / 1_000_000_000u64)
+}
+
+test "a progress report carries the rate and the estimate its window measured" {
+    let progress: ChunkProgress =
+        ChunkProgress.of(8_000u64, 8_000u64, .Some(16_000u64), 1u64, 1_000_000u64)
+    assert progress.received == 8_000u64
+    assert progress.written == 8_000u64
+    assert progress.expected == .Some(16_000u64)
+    assert progress.chunks == 1u64
+    assert progress.elapsed_ns == 1_000_000u64
+    assert progress.rate_bps == 8_000_000u64
+    assert progress.eta_ms == .Some(1u64)
+    assert !ChunkProgress.is_complete(progress)
+    let done: ChunkProgress =
+        ChunkProgress.of(16_000u64, 16_000u64, .Some(16_000u64), 2u64, 2_000_000u64)
+    assert ChunkProgress.is_complete(done)
+}
+
+test "a pump decision names itself and only continue keeps going" {
+    assert PumpDecision.as_str(.Continue) == "continue"
+    assert PumpDecision.as_str(.Cancel) == "cancel"
+    assert PumpDecision.as_str(.Pause) == "pause"
+    assert PumpDecision.continues(.Continue)
+    assert !PumpDecision.continues(.Cancel)
+    assert !PumpDecision.continues(.Pause)
+}

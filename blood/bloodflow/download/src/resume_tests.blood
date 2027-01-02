@@ -504,3 +504,273 @@ test "a download with nothing to recover from is a plain download and leaves no 
         assert std.sys.Fs.read_text(file)? == payload
     }
 }
+
+/// A redirect answer: `status` with a `Location` of `target` and no body.
+priv fn rs_redirect_response(status: u16, target: str) -> str {
+    let out: str = std.text.with_capacity(96u64 + target.len)
+    out.push("HTTP/1.1 ")
+    std.text.push_u64(mut out, status.to_u64())
+    out.push(" Found\r\nLocation: ")
+    out.push(target)
+    out.push("\r\nContent-Length: 0\r\n\r\n")
+    out
+}
+
+test "a redirect during a resume is followed and the record stays under the first URL" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Live,
+        std.sys.Clock.Live, bloodflow.storage.StorageSink.File, std.tasks.PoolTasks,
+    } {
+        let room: str = rs_room("bloodflow-resume-redirect")?
+        defer { let _ = (try std.sys.Fs.remove_tree(room.clone())).ok() }
+        let payload: str = rs_payload(1000u64)
+        let part: str = rs_part(room.clone(), "payload.bin")?
+        let record: str = std.path.join(room.clone(), record_name("payload.bin"))
+
+        // Three answers in order, on one port: a cut, a redirect, and a range answer cut
+        // again — so the record the redirect's bytes leave behind is the one the next
+        // attempt reads, under the URL it first asked for.
+        let responses: Vec<str> = Vec.new()
+        responses.push(rs_cut_response(
+            payload[0u64..100u64].clone(), 1000u64, "\"v1\"",
+        ))
+        responses.push(rs_redirect_response(302u16, "/moved.bin"))
+        responses.push(rs_cut_partial_response(
+            payload[100u64..400u64].clone(), 900u64, 100u64, 999u64, 1000u64, "\"v1\"",
+        ))
+        responses.push(rs_partial_response(
+            payload[400u64..1000u64].clone(), 400u64, 999u64, 1000u64, "\"v1\"",
+        ))
+        let port_out: std.sync.Channel<u64> = std.sync.Channel.new(1u64)
+        scope {
+            let server = fork { dl_serve_on_port(port_out, responses) }
+            let port: u16 = try {
+                port_out.recv()?.to_u16()
+            } catch {
+                std.sync.ChannelClosed { .. } => {
+                    let _served: bool = std.tasks.Task.join_ok(move server)
+                    assert false
+                    0u16
+                }
+            }
+            let first_begun = rs_begin(port, "/payload.bin", room.clone())
+            let first: DownloadResult = finish_resume(first_begun)
+            assert first.outcome is .ResponseFailed
+            assert first.progress.written == 100u64
+            assert rs_size(part.clone()) == 100u64
+            assert rs_present(record.clone())
+
+            // The second attempt is redirected to /moved.bin, answers the range there,
+            // and is cut again at 400 bytes.
+            let second_begun = rs_begin(port, "/payload.bin", room.clone())
+            let second: DownloadResult = finish_resume(second_begun)
+            assert second.outcome is .ResponseFailed
+            assert second.resumed_from == 100u64
+            assert second.progress.written == 400u64
+            assert rs_size(part.clone()) == 400u64
+            assert rs_present(record.clone())
+
+            // The third attempt asks for /payload.bin again — the record's URL — and the
+            // server answers the rest from 400. If the record had been written under the
+            // hop's URL, this attempt would have found no record and restarted from zero.
+            let third_begun = rs_begin(port, "/payload.bin", room.clone())
+            let done: DownloadResult = finish_resume(third_begun)
+            assert std.tasks.Task.join_ok(move server)
+            assert done.outcome is .Completed
+            assert done.resumed_from == 400u64
+            assert done.progress.written == 1000u64
+            assert done.restarted == false
+            let file: str = std.path.join(room.clone(), "payload.bin")
+            let holds: bool = try {
+                std.sys.Fs.read_text(file)? == payload
+            } catch {
+                std.sys.IoError { .. } => false,
+                std.Malformed { .. } => false,
+            }
+            assert holds
+            assert rs_size(file) == 1000u64
+        }
+        std.sync.Channel.release(move port_out)
+    }
+}
+
+test "a chunked resume cancelled mid-body keeps the partial and is continued to completion" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Live,
+        std.sys.Clock.Live, bloodflow.storage.StorageSink.File,
+    } {
+        let room: str = rs_room("bloodflow-resume-chunked-cancel")?
+        defer { let _ = (try std.sys.Fs.remove_tree(room.clone())).ok() }
+        let payload: str = rs_payload(20_000u64)
+        let part: str = rs_part(room.clone(), "payload.bin")?
+        let record: str = std.path.join(room.clone(), record_name("payload.bin"))
+
+        let (listener, port) = rs_listen()?
+        let begun = rs_begin(port, "/payload.bin", room.clone())
+        let served: bool = rs_serve_text(listener, rs_whole_response(payload.clone()))
+        assert served
+        let stopped: DownloadResult = finish_resume_chunked(
+            begun,
+            |_p: ChunkProgress| {},
+            |p: ChunkProgress| -> PumpDecision {
+                if p.chunks >= 1u64 { .Cancel } else { .Continue }
+            },
+        )
+        assert stopped.outcome is .Cancelled
+        assert stopped.code == "cancelled"
+        assert stopped.chunks == 1u64
+        // Exactly one window was appended before the hook stopped the transfer.
+        let stored: u64 = rs_size(part.clone())
+        assert stored > 0u64
+        assert stored < 20_000u64
+        assert stopped.progress.written == stored
+        assert rs_present(record.clone())
+
+        // The next attempt resumes from the cancelled offset and finishes the file.
+        let again = rs_begin(port, "/payload.bin", room.clone())
+        let served_again: bool = rs_serve_text(listener, rs_partial_response(
+            payload[stored..20_000u64].clone(), stored, 19_999u64, 20_000u64, "\"v1\"",
+        ))
+        assert served_again
+        std.sys.Net.close_quiet(move listener)
+        let done: DownloadResult = finish_resume_chunked(
+            again,
+            |_p: ChunkProgress| {},
+            |_p: ChunkProgress| -> PumpDecision { .Continue },
+        )
+        assert done.outcome is .Completed
+        assert done.resumed_from == stored
+        assert done.progress.written == 20_000u64
+        assert !rs_present(record.clone())
+        assert !rs_present(part.clone())
+        let file: str = std.path.join(room.clone(), "payload.bin")
+        assert std.sys.Fs.read_text(file)? == payload
+        assert rs_size(file) == 20_000u64
+    }
+}
+
+test "a chunked resume paused before the first read leaves the partial untouched" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Live,
+        std.sys.Clock.Live, bloodflow.storage.StorageSink.File,
+    } {
+        let room: str = rs_room("bloodflow-resume-chunked-pause")?
+        defer { let _ = (try std.sys.Fs.remove_tree(room.clone())).ok() }
+        let payload: str = rs_payload(1000u64)
+        let part: str = rs_part(room.clone(), "payload.bin")?
+        let record: str = std.path.join(room.clone(), record_name("payload.bin"))
+
+        let (listener, port) = rs_listen()?
+        let begun = rs_begin(port, "/payload.bin", room.clone())
+        let served: bool = rs_serve_text(listener, rs_cut_response(
+            payload[0u64..100u64].clone(), 1000u64, "\"v1\"",
+        ))
+        assert served
+        let first: DownloadResult = finish_resume(begun)
+        assert first.progress.written == 100u64
+
+        let again = rs_begin(port, "/payload.bin", room.clone())
+        let served_again: bool = rs_serve_text(listener, rs_partial_response(
+            payload[100u64..1000u64].clone(), 100u64, 999u64, 1000u64, "\"v1\"",
+        ))
+        assert served_again
+        let paused: DownloadResult = finish_resume_chunked(
+            again,
+            |_p: ChunkProgress| {},
+            |_p: ChunkProgress| -> PumpDecision { .Pause },
+        )
+        assert paused.outcome is .Paused
+        assert paused.code == "paused"
+        assert paused.resumed_from == 100u64
+        assert paused.progress.written == 100u64
+        assert paused.chunks == 0u64
+        // The partial and its record are exactly as the interruption left them.
+        assert rs_size(part.clone()) == 100u64
+        assert rs_present(record.clone())
+
+        // A plain finish after the pause completes from the same offset.
+        let third = rs_begin(port, "/payload.bin", room.clone())
+        let served_third: bool = rs_serve_text(listener, rs_partial_response(
+            payload[100u64..1000u64].clone(), 100u64, 999u64, 1000u64, "\"v1\"",
+        ))
+        assert served_third
+        std.sys.Net.close_quiet(move listener)
+        let done: DownloadResult = finish_resume(third)
+        assert done.outcome is .Completed
+        assert done.resumed_from == 100u64
+        assert done.progress.written == 1000u64
+        let file: str = std.path.join(room.clone(), "payload.bin")
+        assert std.sys.Fs.read_text(file)? == payload
+    }
+}
+
+test "a chunked resume restarts from zero when the server ignores the range" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Live,
+        std.sys.Clock.Live, bloodflow.storage.StorageSink.File,
+    } {
+        let room: str = rs_room("bloodflow-resume-chunked-fallback")?
+        defer { let _ = (try std.sys.Fs.remove_tree(room.clone())).ok() }
+        let payload: str = rs_payload(600u64)
+        let _part: str = rs_part(room.clone(), "payload.bin")?
+        let record: str = std.path.join(room.clone(), record_name("payload.bin"))
+
+        let (listener, port) = rs_listen()?
+        let begun = rs_begin(port, "/payload.bin", room.clone())
+        let served: bool = rs_serve_text(listener, rs_cut_response(
+            payload[0u64..100u64].clone(), 600u64, "\"v1\"",
+        ))
+        assert served
+        let first: DownloadResult = finish_resume(begun)
+        assert first.progress.written == 100u64
+
+        let again = rs_begin(port, "/payload.bin", room.clone())
+        let served_again: bool = rs_serve_text(listener, rs_whole_response(payload.clone()))
+        assert served_again
+        std.sys.Net.close_quiet(move listener)
+        let done: DownloadResult = finish_resume_chunked(
+            again,
+            |_p: ChunkProgress| {},
+            |_p: ChunkProgress| -> PumpDecision { .Continue },
+        )
+        assert done.outcome is .Completed
+        assert done.restarted == true
+        assert done.resumed_from == 0u64
+        assert done.progress.written == 600u64
+        assert !rs_present(record.clone())
+        let file: str = std.path.join(room.clone(), "payload.bin")
+        assert std.sys.Fs.read_text(file)? == payload
+    }
+}
+
+test "begin_resume_with_timeouts carries the timeouts it was given onto the plan" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Live,
+        bloodflow.storage.StorageSink.File,
+    } {
+        let room: str = rs_room("bloodflow-resume-timeouts")?
+        defer { let _ = (try std.sys.Fs.remove_tree(room.clone())).ok() }
+        let (listener, port) = rs_listen()?
+        let begun = begin_resume_with_timeouts(
+            rs_url(port, "/payload.bin"),
+            bloodflow.http.Destination { directory: room.clone(), filename: .None },
+            bloodflow.storage.OverwritePolicy.Refuse,
+            bloodflow.wire.Limits.standard(),
+            default_window(),
+            2_500u64,
+            60_000u64,
+        )
+        match begun {
+            .Refused { error, .. } => {
+                std.sys.Net.close_quiet(move listener)
+                assert false
+            }
+            .Ready { connection, plan } => {
+                assert plan.connect_timeout_ms == 2_500u64
+                assert plan.request_timeout_ms == 60_000u64
+                bloodflow.net.Connection.close(move connection)
+            }
+        }
+        std.sys.Net.close_quiet(move listener)
+    }
+}

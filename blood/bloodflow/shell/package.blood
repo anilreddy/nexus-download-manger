@@ -14,17 +14,19 @@
 /// evaluated by the CPU reference backend into BGRX32 pixels — `painted=yes color=...` is a statement
 /// about a rendered interface, not about a flat fill.
 ///
-/// What is deliberately **not** here: no download engine of its own (starting a queued download needs
-/// one, and the screen refuses rather than faking it), no second copy of the window lifecycle
-/// (`bloodflow.window` owns that), no renderer (`bloodflow.raster` owns the CPU backend), no key
-/// translation (the platform reports raw keycodes, so a key is reported and left alone), and no
-/// fabricated frame. The queue starts empty, so the first screen is the empty state — which is the
-/// honest first screen, not a placeholder for one.
+/// What is deliberately **not** here: no download engine of its own — the queue pump in
+/// `bloodflow.desktop` drives the real engine's `begin` / `finish` (and the resumed pair when a
+/// recovery record exists), and this program provides the storage sink it writes through — no
+/// second copy of the window lifecycle (`bloodflow.window` owns that), no renderer (`bloodflow.raster`
+/// owns the CPU backend), no key translation (the platform reports raw keycodes, so a key is
+/// reported and left alone), and no fabricated frame. The queue starts from the persisted queue
+/// file when there is one, recovered as paused and never auto-started — which is the honest first
+/// screen, not a placeholder for one.
 Package {
     name: "bloodflow.shell"
     entry: "bloodflow.shell.main"
-    caps: [.Env, .Stdio, .Fs, .Net]
-    test_caps: [.Env, .Stdio, .Fs, .Net]
+    caps: [.Clock, .Env, .Stdio, .Fs, .Net]
+    test_caps: [.Clock, .Env, .Stdio, .Fs, .Net, .Scheduler]
     deps: [
         Dep { name: "bloodflow.config", caps: [] }
         Dep { name: "bloodflow.platform", caps: [], allow_ffi: true }
@@ -32,7 +34,11 @@ Package {
         Dep { name: "bloodflow.render", caps: [] }
         Dep { name: "bloodflow.raster", caps: [] }
         Dep { name: "bloodflow.window", caps: [] }
-        Dep { name: "bloodflow.desktop", caps: [.Fs, .Net] }
+        Dep { name: "bloodflow.desktop", caps: [.Clock, .Fs, .Net] }
+        Dep { name: "bloodflow.download", caps: [.Clock, .Fs, .Net] }
+        Dep { name: "bloodflow.disk", caps: [.Fs] }
+        Dep { name: "bloodflow.runtime", caps: [.Clock, .Stdio] }
+        Dep { name: "bloodflow.storage", caps: [] }
     ]
     // No C symbols of its own: this line is what lets the program's `main` provide the X11 service
     // it reaches through `bloodflow.platform`, which is the dep above marked `allow_ffi`.

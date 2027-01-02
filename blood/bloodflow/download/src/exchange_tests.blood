@@ -347,27 +347,313 @@ test "an unsuccessful status is a rejection, never a completed download" {
     }
 }
 
-test "a redirect is refused explicitly rather than followed" {
+/// A `301`/`302` response pointing at `location`, with no body.
+priv fn dl_redirect_response(status: u16, location: str) -> str {
+    let out: str = std.text.with_capacity(96u64 + location.len)
+    out.push("HTTP/1.1 ")
+    std.text.push_u64(mut out, status.to_u64())
+    out.push(" Redirect\r\nLocation: ")
+    out.push(location)
+    out.push("\r\nContent-Length: 0\r\n\r\n")
+    out
+}
+
+/// Serves `responses` in order on `listener`, one accept per response, then closes the listener.
+///
+/// Runs on a forked task: the client dials each hop against the backlog while this serves, which
+/// is the only order a redirect can be answered in — the hop's dial happens inside `finish`, so
+/// the test thread cannot serve it itself.
+priv fn dl_serve_many(move listener: std.os.Fd, responses: Vec<str>)
+    -> bool needs { std.sys.Net } {
+    let ok: bool = true
+    let i: u64 = 0u64
+    while i < responses.len() {
+        let peer: std.Result<std.os.Fd, std.sys.IoError> = try {
+            std.Result.Ok { value: std.sys.Net.accept(listener)? }
+        } catch {
+            err => std.Result.Err { error: err },
+        }
+        match peer {
+            .Err { .. } => {
+                ok = false
+                break
+            }
+            .Ok { value } => {
+                let bytes: std.bytes.Bytes =
+                    std.bytes.Bytes.from_vec(std.bytes.of_str(responses[i].clone()))
+                if !dl_answer(move value, bytes.view_of()) {
+                    ok = false
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    std.sys.Net.close_quiet(move listener)
+    ok
+}
+
+/// Binds a loopback listener on a forked task, reports its port on `port_out`, and serves
+/// `responses` in order on it.
+///
+/// The listener is created inside the fork because a linear `Fd` cannot be moved into one; the
+/// port crosses back on a channel, which is how the test learns where to dial. A bind failure is
+/// a `false` answer, not a test failure: the assertions that follow report it.
+priv fn dl_serve_on_port(
+    port_out: std.sync.Channel<u64>,
+    responses: Vec<str>,
+) -> bool needs { std.sys.Net } {
+    let served: bool = try {
+        let (listener, port) = dl_listen()?
+        let _sent = port_out.send(port.to_u64())
+        dl_serve_many(move listener, responses)
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    served
+}
+priv fn dl_plan_for(url: str) -> Plan fails { FetchError } {
+    let target: Target = Target.parse(url.clone())?
+    Plan {
+        target: target,
+        directory: "",
+        filename: "x.bin",
+        policy: bloodflow.storage.OverwritePolicy.Refuse,
+        limits: bloodflow.wire.Limits.standard(),
+        window: default_window(),
+        connect_timeout_ms: default_connect_timeout_ms(),
+        request_timeout_ms: default_request_timeout_ms(),
+    }
+}
+
+/// The head `text` states, parsed the way the wire layer parses it.
+priv fn dl_head_for(text: str) -> bloodflow.wire.Head fails { bloodflow.wire.WireError } {
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.from_vec(std.bytes.of_str(text))
+    bloodflow.wire.parse_head(bytes.view_of(), bloodflow.wire.Limits.standard())?
+}
+
+test "a redirect to a relative path is followed to the file it points at" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Live,
+        bloodflow.storage.StorageSink.File, std.tasks.PoolTasks,
+    } {
+        let room: str = dl_room("bloodflow-download-redirect-follow")?
+        defer { let _ = (try std.sys.Fs.remove_tree(room.clone())).ok() }
+        let payload: str = "hello, redirected"
+        let responses: Vec<str> = Vec.new()
+        responses.push(dl_redirect_response(302u16, "/elsewhere.bin"))
+        responses.push(dl_body_response(payload.clone()))
+        let port_out: std.sync.Channel<u64> = std.sync.Channel.new(1u64)
+        scope {
+            let server = fork { dl_serve_on_port(port_out, responses) }
+            let port: u16 = try {
+                port_out.recv()?.to_u16()
+            } catch {
+                std.sync.ChannelClosed { .. } => {
+                    let _served: bool = std.tasks.Task.join_ok(move server)
+                    assert false
+                    0u16
+                }
+            }
+            let begun = dl_begin(port, "/moved.bin", room.clone())
+            let done: DownloadResult = finish(begun)
+            assert std.tasks.Task.join_ok(move server)
+            assert done.outcome is .Completed
+            assert done.code == "completed"
+            assert done.progress.written == payload.len
+            assert done.error is .None
+            // The file keeps the name the first request implied: a hop never renames it.
+            assert done.filename == .Some("moved.bin")
+            let path: Option<str> = DownloadResult.file_path(done)
+            let .Some(file) = path else { assert false }
+            let holds: bool = try {
+                std.sys.Fs.read_text(file)? == payload
+            } catch {
+                std.sys.IoError { .. } => false,
+                std.Malformed { .. } => false,
+            }
+            assert holds
+        }
+        std.sync.Channel.release(move port_out)
+    }
+}
+
+test "a chain of redirects is followed hop by hop" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Live,
+        bloodflow.storage.StorageSink.File, std.tasks.PoolTasks,
+    } {
+        let room: str = dl_room("bloodflow-download-redirect-chain")?
+        defer { let _ = (try std.sys.Fs.remove_tree(room.clone())).ok() }
+        let payload: str = "at the end of the chain"
+        let responses: Vec<str> = Vec.new()
+        responses.push(dl_redirect_response(301u16, "/second.bin"))
+        responses.push(dl_redirect_response(307u16, "/third.bin"))
+        responses.push(dl_body_response(payload.clone()))
+        let port_out: std.sync.Channel<u64> = std.sync.Channel.new(1u64)
+        scope {
+            let server = fork { dl_serve_on_port(port_out, responses) }
+            let port: u16 = try {
+                port_out.recv()?.to_u16()
+            } catch {
+                std.sync.ChannelClosed { .. } => {
+                    let _served: bool = std.tasks.Task.join_ok(move server)
+                    assert false
+                    0u16
+                }
+            }
+            let begun = dl_begin(port, "/first.bin", room.clone())
+            let done: DownloadResult = finish(begun)
+            assert std.tasks.Task.join_ok(move server)
+            assert done.outcome is .Completed
+            assert done.filename == .Some("first.bin")
+            let path: Option<str> = DownloadResult.file_path(done)
+            let .Some(file) = path else { assert false }
+            let holds: bool = try {
+                std.sys.Fs.read_text(file)? == payload
+            } catch {
+                std.sys.IoError { .. } => false,
+                std.Malformed { .. } => false,
+            }
+            assert holds
+        }
+        std.sync.Channel.release(move port_out)
+    }
+}
+
+test "a redirect to https is refused without dialling it" {
     provide {
         std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Live,
         bloodflow.storage.StorageSink.File,
     } {
-        let room: str = dl_room("bloodflow-download-redirect")?
+        let room: str = dl_room("bloodflow-download-redirect-https")?
         defer { let _ = (try std.sys.Fs.remove_tree(room.clone())).ok() }
-        let response: str = std.text.with_capacity(128u64)
-        response.push("HTTP/1.1 301 Moved Permanently\r\n")
-        response.push("Location: http://example.com/elsewhere\r\nContent-Length: 0\r\n\r\n")
         let (listener, port) = dl_listen()?
         let begun = dl_begin(port, "/moved.bin", room.clone())
-        let served: bool = dl_served_text(listener, response)
+        let served: bool = dl_served_text(
+            listener, dl_redirect_response(302u16, "https://127.0.0.1:9/elsewhere.bin"),
+        )
         assert served
 
         let done: DownloadResult = finish(begun)
-        assert done.outcome is .RedirectNotFollowed
-        assert done.code == "redirect_not_followed"
-        assert done.message.len() > 0u64
+        assert done.outcome is .TlsUnavailable
+        assert done.code == "tls_unavailable"
+        assert done.error is .Some
         assert std.sys.Fs.list(room.clone())?.len() == 0u64
     }
+}
+
+test "a redirect to another scheme is refused without dialling it" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Live,
+        bloodflow.storage.StorageSink.File,
+    } {
+        let room: str = dl_room("bloodflow-download-redirect-scheme")?
+        defer { let _ = (try std.sys.Fs.remove_tree(room.clone())).ok() }
+        let (listener, port) = dl_listen()?
+        let begun = dl_begin(port, "/moved.bin", room.clone())
+        let served: bool = dl_served_text(
+            listener, dl_redirect_response(302u16, "ftp://127.0.0.1:9/elsewhere.bin"),
+        )
+        assert served
+
+        let done: DownloadResult = finish(begun)
+        assert done.outcome is .InvalidTarget
+        assert done.code == "invalid_target"
+        assert std.sys.Fs.list(room.clone())?.len() == 0u64
+    }
+}
+
+test "the redirect verdict resolves a relative location against the request URL" {
+    let plan: Plan = dl_plan_for("http://127.0.0.1:8080/dir/first.bin")?
+    let head: bloodflow.wire.Head =
+        dl_head_for("HTTP/1.1 302 Found\r\nLocation: second.bin\r\nContent-Length: 0\r\n\r\n")?
+    match head_verdict(head, plan.target.url.clone(), 0u64, Vec.new()) {
+        .Follow { url } => assert url == "http://127.0.0.1:8080/dir/second.bin",
+        _ => assert false,
+    }
+    let plan: Plan = dl_plan_for("http://127.0.0.1:8080/dir/first.bin")?
+    let head: bloodflow.wire.Head =
+        dl_head_for("HTTP/1.1 302 Found\r\nLocation: /abs.bin\r\nContent-Length: 0\r\n\r\n")?
+    match head_verdict(head, plan.target.url.clone(), 0u64, Vec.new()) {
+        .Follow { url } => assert url == "http://127.0.0.1:8080/abs.bin",
+        _ => assert false,
+    }
+    let plan: Plan = dl_plan_for("http://127.0.0.1:8080/dir/first.bin?x=1")?
+    let head: bloodflow.wire.Head =
+        dl_head_for("HTTP/1.1 302 Found\r\nLocation: ?x=2\r\nContent-Length: 0\r\n\r\n")?
+    match head_verdict(head, plan.target.url.clone(), 0u64, Vec.new()) {
+        .Follow { url } => assert url == "http://127.0.0.1:8080/dir/first.bin?x=2",
+        _ => assert false,
+    }
+}
+
+test "the redirect verdict refuses a loop, a sixth hop and a status it does not follow" {
+    let plan: Plan = dl_plan_for("http://127.0.0.1:8080/a.bin")?
+    let head: bloodflow.wire.Head =
+        dl_head_for("HTTP/1.1 302 Found\r\nLocation: /a.bin\r\nContent-Length: 0\r\n\r\n")?
+    let visited: Vec<str> = Vec.new()
+    visited.push("http://127.0.0.1:8080/a.bin")
+    match head_verdict(head, plan.target.url.clone(), 0u64, visited) {
+        .Refuse { error } => assert error is FetchError.RedirectLoop { .. },
+        _ => assert false,
+    }
+    let plan: Plan = dl_plan_for("http://127.0.0.1:8080/a.bin")?
+    let head: bloodflow.wire.Head =
+        dl_head_for("HTTP/1.1 302 Found\r\nLocation: /b.bin\r\nContent-Length: 0\r\n\r\n")?
+    match head_verdict(head, plan.target.url.clone(), max_redirects(), Vec.new()) {
+        .Refuse { error } => assert error is FetchError.RedirectNotFollowed { .. },
+        _ => assert false,
+    }
+    let plan: Plan = dl_plan_for("http://127.0.0.1:8080/a.bin")?
+    let head: bloodflow.wire.Head =
+        dl_head_for("HTTP/1.1 304 Not Modified\r\nLocation: /b.bin\r\nContent-Length: 0\r\n\r\n")?
+    match head_verdict(head, plan.target.url.clone(), 0u64, Vec.new()) {
+        .Refuse { error } => assert error is FetchError.StatusRejected { .. },
+        _ => assert false,
+    }
+    let plan: Plan = dl_plan_for("http://127.0.0.1:8080/a.bin")?
+    let head: bloodflow.wire.Head =
+        dl_head_for("HTTP/1.1 302 Found\r\nContent-Length: 0\r\n\r\n")?
+    match head_verdict(head, plan.target.url.clone(), 0u64, Vec.new()) {
+        .Refuse { error } => assert error is FetchError.StatusRejected { .. },
+        _ => assert false,
+    }
+}
+
+test "the redirect verdict refuses an https target and a scheme it cannot speak" {
+    let plan: Plan = dl_plan_for("http://127.0.0.1:8080/a.bin")?
+    let head: bloodflow.wire.Head = dl_head_for(
+        "HTTP/1.1 302 Found\r\nLocation: https://127.0.0.1:8080/b.bin\r\nContent-Length: 0\r\n\r\n",
+    )?
+    match head_verdict(head, plan.target.url.clone(), 0u64, Vec.new()) {
+        .Refuse { error } => assert error is FetchError.TlsUnavailable { .. },
+        _ => assert false,
+    }
+    let plan: Plan = dl_plan_for("http://127.0.0.1:8080/a.bin")?
+    let head: bloodflow.wire.Head = dl_head_for(
+        "HTTP/1.1 302 Found\r\nLocation: gopher://127.0.0.1:8080/b.bin\r\nContent-Length: 0\r\n\r\n",
+    )?
+    match head_verdict(head, plan.target.url.clone(), 0u64, Vec.new()) {
+        .Refuse { error } => assert error is FetchError.UnsupportedScheme { .. },
+        _ => assert false,
+    }
+}
+
+test "a connect deadline is built from milliseconds" {
+    let deadline: std.os.Timespec = connect_deadline(10_000u64)
+    assert deadline.sec == 10i64
+    assert deadline.nsec == 0i64
+    let deadline: std.os.Timespec = connect_deadline(1_500u64)
+    assert deadline.sec == 1i64
+    assert deadline.nsec == 500_000_000i64
+    assert default_connect_timeout_ms() == 10_000u64
+    assert default_request_timeout_ms() == 300_000u64
+    assert max_redirects() == 5u64
+    assert is_followed_redirect(301u16)
+    assert is_followed_redirect(308u16)
+    assert !is_followed_redirect(300u16)
+    assert !is_followed_redirect(304u16)
+    assert !is_followed_redirect(305u16)
 }
 
 test "a peer that closes before the promised length is an incomplete body, not a file" {
@@ -502,3 +788,269 @@ test "the declared length wins over bytes the server sends after it" {
         assert std.sys.Fs.read_text(file)? == "exact"
     }
 }
+
+/// A deterministic payload of `bytes` bytes: the 64-byte unit repeated, cut to length.
+priv fn dl_big_payload(bytes: u64) -> str {
+    let unit: str = "0123456789abcdefghijklmnopqrstuvwxyz-ABCDEFGHIJKLMNOPQRSTUVWXYZ_"
+    let out: str = std.text.with_capacity(bytes)
+    let i: u64 = 0u64
+    while i < bytes {
+        let take: u64 = if bytes - i < 64u64 { bytes - i } else { 64u64 }
+        out.push(unit[0u64..take])
+        i = i + take
+    }
+    out
+}
+
+/// The progress reports `finish_chunked` made, recorded through a mutex the hook closes over.
+priv fn dl_reports() -> std.sync.Mutex<Vec<ChunkProgress>> {
+    std.sync.Mutex.new<Vec<ChunkProgress>>(Vec.new())
+}
+
+/// The reports the hook recorded, in the order they arrived.
+priv fn dl_reported(store: std.sync.Mutex<Vec<ChunkProgress>>) -> Vec<ChunkProgress> {
+    std.sync.Mutex.with<Vec<ChunkProgress>, Vec<ChunkProgress>>(store, |mut v: Vec<ChunkProgress>| -> Vec<ChunkProgress> {
+        v.clone()
+    })
+}
+
+test "a chunked finish reports every stored window with a real rate and estimate" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Live,
+        std.sys.Clock.Live, bloodflow.storage.StorageSink.File,
+    } {
+        let room: str = dl_room("bloodflow-download-chunked-progress")?
+        defer { let _ = (try std.sys.Fs.remove_tree(room.clone())).ok() }
+        let payload: str = dl_big_payload(20_000u64)
+        let (listener, port) = dl_listen()?
+        let begun = dl_begin(port, "/big.bin", room.clone())
+        let served: bool = dl_served_text(listener, dl_body_response(payload.clone()))
+        assert served
+
+        let store: std.sync.Mutex<Vec<ChunkProgress>> = dl_reports()
+        let done: DownloadResult = finish_chunked(
+            begun,
+            |p: ChunkProgress| {
+                std.sync.Mutex.with<Vec<ChunkProgress>, ()>(store, |mut v: Vec<ChunkProgress>| {
+                    v.push(p)
+                })
+            },
+            |_p: ChunkProgress| -> PumpDecision { .Continue },
+        )
+        assert done.outcome is .Completed
+        let reports: Vec<ChunkProgress> = dl_reported(store)
+        // The wire delivers at most one window per call, so the count depends on how the
+        // packets arrived; what is fixed is that the reports cover every byte, in order.
+        assert reports.len() >= 3u64
+        assert reports.len() == done.chunks
+        assert reports[0].received == reports[0].written
+        assert reports[0].expected == .Some(20_000u64)
+        assert reports[0].chunks == 1u64
+        assert reports[1].written > reports[0].written
+        let last: ChunkProgress = reports[reports.len() - 1u64]
+        assert last.written == 20_000u64
+        assert last.chunks == reports.len()
+        // A real clock measured a real transfer: time passed and bytes moved.
+        assert last.elapsed_ns > 0u64
+        assert last.rate_bps > 0u64
+        // The last window finished the file, so there is nothing left to estimate.
+        assert last.eta_ms is .None
+        assert ChunkProgress.is_complete(last)
+        let _ = std.sync.Mutex.into_inner(move store)
+        let .Some(file) = DownloadResult.file_path(done) else { assert false }
+        assert std.sys.Fs.read_text(file)? == payload
+    }
+}
+
+test "a chunked finish under a fixed clock reports a zero rate honestly" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Live,
+        std.sys.Clock.Fixed, bloodflow.storage.StorageSink.File,
+    } {
+        let room: str = dl_room("bloodflow-download-chunked-fixed")?
+        defer { let _ = (try std.sys.Fs.remove_tree(room.clone())).ok() }
+        let payload: str = dl_big_payload(9_000u64)
+        let (listener, port) = dl_listen()?
+        let begun = dl_begin(port, "/fixed.bin", room.clone())
+        let served: bool = dl_served_text(listener, dl_body_response(payload.clone()))
+        assert served
+
+        let store: std.sync.Mutex<Vec<ChunkProgress>> = dl_reports()
+        let done: DownloadResult = finish_chunked(
+            begun,
+            |p: ChunkProgress| {
+                std.sync.Mutex.with<Vec<ChunkProgress>, ()>(store, |mut v: Vec<ChunkProgress>| {
+                    v.push(p)
+                })
+            },
+            |_p: ChunkProgress| -> PumpDecision { .Continue },
+        )
+        assert done.outcome is .Completed
+        let reports: Vec<ChunkProgress> = dl_reported(store)
+        assert reports.len() >= 2u64
+        // No time passed under a fixed clock, so no rate and no estimate are claimed.
+        assert reports[0].elapsed_ns == 0u64
+        assert reports[0].rate_bps == 0u64
+        assert reports[0].eta_ms is .None
+        let _ = std.sync.Mutex.into_inner(move store)
+    }
+}
+
+test "a chunked finish cancelled after one window stops with what it stored" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Live,
+        std.sys.Clock.Live, bloodflow.storage.StorageSink.File,
+    } {
+        let room: str = dl_room("bloodflow-download-chunked-cancel")?
+        defer { let _ = (try std.sys.Fs.remove_tree(room.clone())).ok() }
+        let payload: str = dl_big_payload(20_000u64)
+        let (listener, port) = dl_listen()?
+        let begun = dl_begin(port, "/cancel.bin", room.clone())
+        let served: bool = dl_served_text(listener, dl_body_response(payload.clone()))
+        assert served
+
+        let done: DownloadResult = finish_chunked(
+            begun,
+            |_p: ChunkProgress| {},
+            |p: ChunkProgress| -> PumpDecision {
+                if p.chunks >= 1u64 { .Cancel } else { .Continue }
+            },
+        )
+        assert done.outcome is .Cancelled
+        assert done.code == "cancelled"
+        // Exactly one window was stored before the hook stopped the transfer; its size is
+        // whatever the wire delivered first, which is at most one window and more than nothing.
+        assert done.progress.written > 0u64
+        assert done.progress.written < 20_000u64
+        assert done.progress.expected == .Some(20_000u64)
+        assert done.chunks == 1u64
+        assert done.error is .Some
+        // Nothing is published and nothing is staged: a cancelled fresh download keeps nothing.
+        assert std.sys.Fs.list(room.clone())?.len() == 0u64
+    }
+}
+
+test "a chunked finish cancelled before the first read stores nothing" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Live,
+        std.sys.Clock.Live, bloodflow.storage.StorageSink.File,
+    } {
+        let room: str = dl_room("bloodflow-download-chunked-precancel")?
+        defer { let _ = (try std.sys.Fs.remove_tree(room.clone())).ok() }
+        let payload: str = dl_big_payload(20_000u64)
+        let (listener, port) = dl_listen()?
+        let begun = dl_begin(port, "/precancel.bin", room.clone())
+        let served: bool = dl_served_text(listener, dl_body_response(payload.clone()))
+        assert served
+
+        let done: DownloadResult = finish_chunked(
+            begun,
+            |_p: ChunkProgress| {},
+            |_p: ChunkProgress| -> PumpDecision { .Cancel },
+        )
+        assert done.outcome is .Cancelled
+        assert done.progress.written == 0u64
+        assert done.chunks == 0u64
+        assert std.sys.Fs.list(room.clone())?.len() == 0u64
+    }
+}
+
+test "a chunked finish paused after one window stops with what it stored" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Live,
+        std.sys.Clock.Live, bloodflow.storage.StorageSink.File,
+    } {
+        let room: str = dl_room("bloodflow-download-chunked-pause")?
+        defer { let _ = (try std.sys.Fs.remove_tree(room.clone())).ok() }
+        let payload: str = dl_big_payload(20_000u64)
+        let (listener, port) = dl_listen()?
+        let begun = dl_begin(port, "/pause.bin", room.clone())
+        let served: bool = dl_served_text(listener, dl_body_response(payload.clone()))
+        assert served
+
+        let done: DownloadResult = finish_chunked(
+            begun,
+            |_p: ChunkProgress| {},
+            |p: ChunkProgress| -> PumpDecision {
+                if p.chunks >= 1u64 { .Pause } else { .Continue }
+            },
+        )
+        assert done.outcome is .Paused
+        assert done.code == "paused"
+        assert done.progress.written > 0u64
+        assert done.progress.written < 20_000u64
+        assert done.chunks == 1u64
+        assert std.sys.Fs.list(room.clone())?.len() == 0u64
+    }
+}
+
+test "a chunked finish streams a large file window by window, byte for byte" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Live,
+        std.sys.Clock.Live, bloodflow.storage.StorageSink.File,
+    } {
+        let room: str = dl_room("bloodflow-download-chunked-large")?
+        defer { let _ = (try std.sys.Fs.remove_tree(room.clone())).ok() }
+        let payload: str = dl_big_payload(1_048_576u64)
+        let (listener, port) = dl_listen()?
+        let begun = dl_begin(port, "/large.bin", room.clone())
+        let served: bool = dl_served_text(listener, dl_body_response(payload.clone()))
+        assert served
+
+        let done: DownloadResult = finish_chunked(
+            begun,
+            |_p: ChunkProgress| {},
+            |_p: ChunkProgress| -> PumpDecision { .Continue },
+        )
+        assert done.outcome is .Completed
+        assert done.progress.written == 1_048_576u64
+        // At most one window per call, so at least 128 windows for a mebibyte.
+        assert done.chunks >= 128u64
+        let .Some(file) = DownloadResult.file_path(done) else { assert false }
+        assert std.sys.Fs.read_text(file)? == payload
+    }
+}
+
+test "a chunked finish reads a chunked body with no promised length" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Live,
+        std.sys.Clock.Live, bloodflow.storage.StorageSink.File,
+    } {
+        let room: str = dl_room("bloodflow-download-chunked-encoding")?
+        defer { let _ = (try std.sys.Fs.remove_tree(room.clone())).ok() }
+        let payload: str = dl_big_payload(3_000u64)
+        let (listener, port) = dl_listen()?
+        let begun = dl_begin(port, "/chunked.bin", room.clone())
+        let response: str = std.text.with_capacity(128u64 + payload.len)
+        response.push("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+        response.push("bb8\r\n")
+        response.push(payload.clone())
+        response.push("\r\n0\r\n\r\n")
+        let served: bool = dl_served_text(listener, response)
+        assert served
+
+        let store: std.sync.Mutex<Vec<ChunkProgress>> = dl_reports()
+        let done: DownloadResult = finish_chunked(
+            begun,
+            |p: ChunkProgress| {
+                std.sync.Mutex.with<Vec<ChunkProgress>, ()>(store, |mut v: Vec<ChunkProgress>| {
+                    v.push(p)
+                })
+            },
+            |_p: ChunkProgress| -> PumpDecision { .Continue },
+        )
+        assert done.outcome is .Completed
+        assert done.progress.written == 3_000u64
+        assert done.progress.expected is .None
+        let reports: Vec<ChunkProgress> = dl_reported(store)
+        assert reports.len() >= 1u64
+        let last: ChunkProgress = reports[reports.len() - 1u64]
+        assert last.written == 3_000u64
+        assert last.expected is .None
+        assert last.eta_ms is .None
+        let _ = std.sync.Mutex.into_inner(move store)
+        let .Some(file) = DownloadResult.file_path(done) else { assert false }
+        assert std.sys.Fs.read_text(file)? == payload
+    }
+}
+

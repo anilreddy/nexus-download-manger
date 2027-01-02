@@ -1,0 +1,152 @@
+/// Executing a retry policy: re-running a failed exchange inside the budget [[RetryPolicy]] states.
+///
+/// The policy is pure: it answers whether another attempt is allowed, and nothing in it starts a
+/// download, waits, or counts on its own. This file is the executor that acts on it — it runs the
+/// attempt, builds the record the policy decides on from the attempt's own result, spends one unit
+/// of budget per retry, and waits with a doubling backoff between attempts. It lives in the download
+/// package, not in the UI, so a retry is a provider decision about a failed transfer, never a
+/// button a caller has to remember to press.
+///
+/// What it does not do: it never retries a transfer the caller stopped — a cancelled or paused
+/// result is terminal to the policy, and the policy is never consulted for one — and it never
+/// invents a failure context. A failed attempt that carries no error has no opinion about whether
+/// a retry could help, so the policy denies it as unclassified and the executor stops.
+namespace bloodflow.download;
+
+/// One retry run: the last attempt's result, and how many attempts it cost.
+pub struct RetryRun {
+    /// The result of the last attempt: the completed download, or the failure that stopped it.
+    pub result: DownloadResult,
+    /// Attempts spent, counting the first one: `1` when nothing was retried.
+    pub attempts: u64,
+    /// Retries spent: attempts beyond the first, each one a unit of the policy's budget.
+    pub retried: u64,
+}
+
+/// The backoff before retry number `retry` (1-based): the base delay doubled per retry.
+///
+/// The first retry waits the base delay, the second twice it, the third four times it, and so on,
+/// saturating at the largest count rather than wrapping: a backoff that wraps to a small number
+/// would retry sooner the longer the failure lasted, which is the opposite of a backoff.
+pub fn backoff_ms(base_delay_ms: u64, retry: u64) -> u64 {
+    let delay: u64 = base_delay_ms
+    let doublings: u64 = if retry == 0u64 { 0u64 } else { retry - 1u64 }
+    for _ in 0..doublings {
+        if delay > std.u64.MAX / 2u64 {
+            return std.u64.MAX
+        }
+        delay = delay * 2u64
+    }
+    delay
+}
+
+/// Waits `ms` milliseconds, or not at all when the delay is zero: a zero backoff is a test's way
+/// of saying "retry at once", and a sleep of zero would still cost a clock read.
+fn sleep_ms(ms: u64) needs { std.sys.Clock } {
+    if ms == 0u64 {
+        return
+    }
+    let ns: u64 = if ms > 18_446_744_073_709u64 {
+        std.u64.MAX
+    } else {
+        ms * 1_000_000u64
+    }
+    std.time.sleep(std.time.nanos(ns))
+}
+
+/// The record [[RetryPolicy.decide]] decides on, built from one attempt's own result.
+///
+/// The state is the outcome's: `Completed` for a completed download, `Cancelled` for one the
+/// caller stopped, `Paused` for one the caller paused, `Failed` for anything else. A failure
+/// context is attached only to a failed record — a cancelled or paused record carries none, so
+/// the policy's terminal answer is the one that stops it — and only when the attempt carried an
+/// error to describe. The category is the engine error's own code, mapped onto the failure
+/// vocabulary, and the retryable flag is the error's own: a network failure may improve, a
+/// refused destination will not, and a stop the caller asked for never retries.
+fn record_for(
+    metadata: bloodflow.http.DownloadMetadata,
+    result: DownloadResult,
+) -> bloodflow.http.DownloadRecord {
+    let state: bloodflow.core.DownloadState = match result.outcome {
+        .Completed => .Completed,
+        .Cancelled => .Cancelled,
+        .Paused => .Paused,
+        _ => .Failed,
+    }
+    let failure: Option<bloodflow.http.DownloadFailure> = if state is .Failed {
+        match result.error {
+            .None => .None,
+            .Some(engine_error) => .Some(bloodflow.http.DownloadFailure {
+                category: category_for(engine_error.code),
+                code: engine_error.code.as_str(),
+                description: engine_error.message.clone(),
+                retryable: .Some(engine_error.retryable),
+            }),
+        }
+    } else {
+        .None
+    }
+    bloodflow.http.DownloadRecord {
+        metadata: metadata.clone(),
+        state: state,
+        progress: bloodflow.core.Progress {
+            received: result.progress.written,
+            expected: result.progress.expected,
+        },
+        failure: failure,
+        integrity: bloodflow.http.IntegrityMetadata.none(),
+    }
+}
+
+/// The failure category an engine error code belongs to.
+fn category_for(code: bloodflow.core.ErrorCode) -> bloodflow.http.FailureCategory {
+    match code {
+        .InvalidArgument => .InvalidRequest,
+        .UnsupportedProtocol => .InvalidRequest,
+        .Tls => .InvalidRequest,
+        .Network => .NetworkFailure,
+        .NotFound => .ServerFailure,
+        .UnsupportedCapability => .ServerFailure,
+        .Filesystem => .StorageFailure,
+        .IntegrityMismatch => .ServerFailure,
+        .SourceChanged => .ServerFailure,
+        .Shutdown => .CancelledOperation,
+        _ => .UnknownFailure,
+    }
+}
+
+/// Runs `attempt` until it completes or the policy says stop, spending one unit of budget per
+/// retry and waiting with a doubling backoff between attempts.
+///
+/// The first attempt always runs. A completed attempt ends the run at once, with no budget spent.
+/// Any other result is turned into the record the policy decides on, and a denial — disabled,
+/// terminal, not failed, no context, not retryable, unclassified, or exhausted — ends the run
+/// with that result. An allowed retry spends one unit of the policy's budget, waits the backoff
+/// for that retry number, and runs the attempt again, fresh: the attempt closure is responsible
+/// for starting over, or resuming when a recovery record allows it, as the engine's does.
+pub fn run_with_retries(
+    policy: bloodflow.http.RetryPolicy,
+    metadata: bloodflow.http.DownloadMetadata,
+    base_delay_ms: u64,
+    attempt: () -> DownloadResult from { attempt },
+) -> RetryRun needs { std.sys.Clock } {
+    let spent: bloodflow.http.RetryPolicy = policy
+    let attempts: u64 = 0u64
+    let retried: u64 = 0u64
+    loop {
+        let result: DownloadResult = attempt()
+        attempts = attempts + 1u64
+        if result.outcome is .Completed {
+            return RetryRun { result: result, attempts: attempts, retried: retried }
+        }
+        let record: bloodflow.http.DownloadRecord = record_for(metadata, result)
+        match bloodflow.http.RetryPolicy.decide(spent, record) {
+            .Allowed => {
+                spent.attempts = spent.attempts + 1u64
+                retried = retried + 1u64
+                sleep_ms(backoff_ms(base_delay_ms, retried))
+            }
+            _ => return RetryRun { result: result, attempts: attempts, retried: retried },
+        }
+    }
+}

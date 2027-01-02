@@ -50,39 +50,73 @@ pub const EXIT_RUNTIME: u8 = 5u8;
 /// The program root: the standard stream for the trace, the environment for the display name and the
 /// command line. Those two are the only host layers this program asks for.
 pub fn main() -> u8 {
-    provide { std.sys.SystemStdio, std.sys.SystemEnv, bloodflow.platform.Xlib, std.Unsafe } {
+    provide {
+        std.sys.SystemStdio, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live,
+        std.sys.Net.Live, std.sys.Dns.Live, bloodflow.storage.StorageSink.File,
+        bloodflow.platform.Xlib, std.Unsafe,
+    } {
         run()
     }
 }
 
 /// Reads the command line, opens the window on the display the caller named, and reports what happened.
 ///
-/// The screen is opened before the window, from the settings: the download directory is the
+/// The screen is opened from the settings: the download directory is the configured one, or the
 /// desktop's `Downloads` folder under `HOME` (empty when `HOME` is unknown, which refuses new
-/// downloads until a folder is chosen), and `--dark` fixes the theme preference to dark.
+/// downloads until a folder is chosen), and `--dark` fixes the theme preference to dark. Saved
+/// settings are loaded when there are any — defaults only when there are none — and the queue a
+/// previous run left behind is recovered as paused, never started, and written back normalized.
+///
+/// The storage sink is provided here, so the controller's `start` and `complete` work from the
+/// real binary: the file the engine writes is a real file, not a promise. The download engine
+/// itself is still the plain-HTTP `begin` / `finish` the controller already calls; there is no
+/// TLS. The pump streams in windows through the chunked finish, reporting each stored window in
+/// the event loop's live handle and asking after each whether the transfer is still wanted — a
+/// transfer is stopped from another thread through that handle, and the rows it paints carry the
+/// measured speed and estimate. The loop still blocks while a run is in flight, so no click can
+/// land mid-transfer and no frame is painted mid-transfer yet; that is the threaded pump's work,
+/// not this round's.
 pub fn run() -> u8
-    needs { std.sys.Env, std.sys.Stdio, bloodflow.platform.Xlib, std.Unsafe } {
+    needs {
+        std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Stdio,
+        bloodflow.platform.Xlib, bloodflow.storage.StorageSink, std.Unsafe,
+    } {
     let mode: str = argument(0u64, "smoke")
     let dark: bool = flag("--dark")
     let light: str = if dark { "dark" } else { "light" }
     std.sys.Stdio.eprintln("shell: mode=${mode} theme=${light}")
 
+    let config: bloodflow.config.Config = load_config()
     let home: str = match std.sys.Env.var("HOME") {
         .Some(value) => value,
         .None => "",
     }
-    let directory: str = if home.len == 0u64 { "" } else { "${home}/Downloads" }
-    let settings: bloodflow.desktop.Settings = bloodflow.desktop.Settings.defaults(directory)
+    let settings_path: str = bloodflow.desktop.Settings.path(home)
+    let queue_path: str = bloodflow.desktop.QueueFile.path(home)
+    let fallback: bloodflow.desktop.Settings = fallback_settings(home, config)
+    let settings: bloodflow.desktop.Settings =
+        bloodflow.desktop.Settings.load_if_present(settings_path.clone(), fallback)
     if dark {
         settings.theme = bloodflow.ui.Preference.Dark
     }
-    let screen: Screen = match Screen.open(settings, WIDTH, HEIGHT) {
+    let recovered: bloodflow.desktop.Recovered =
+        bloodflow.desktop.QueueFile.recover(queue_path.clone(), settings)
+    if recovered.refused > 0u64 {
+        std.sys.Stdio.eprintln(
+            "shell: queue=recovered refused=${recovered.refused} state=paused",
+        )
+    }
+    let controller: bloodflow.desktop.Controller = recovered.controller
+    let screen: Screen = match Screen.open_recovered(settings, WIDTH, HEIGHT, controller.entries) {
         .Some(opened) => opened,
         .None => {
             std.sys.Stdio.eprintln("shell: screen=unavailable reason=renderer refused the size")
             return EXIT_RUNTIME
         },
     }
+    let saved_settings: bloodflow.desktop.Settings = persist(
+        screen, settings_path.clone(), queue_path.clone(), screen.controller.settings.clone(),
+    )
     let background: u32 = canvas(screen.theme)
     let display: str = match std.sys.Env.var("DISPLAY") {
         .Some(value) => value,
@@ -109,11 +143,125 @@ pub fn run() -> u8
             let adapter: str = platform
             Screen.signal(mut screen, bloodflow.window.Signal.Create)
             if mode == "serve" {
-                serve(mut window, adapter, display, mut screen, background)
+                serve(
+                    mut window, adapter, display, mut screen, background, settings_path,
+                    queue_path, saved_settings,
+                )
             } else {
                 smoke(mut window, adapter, display, mut screen, background)
             }
         },
+    }
+}
+
+/// The configuration from the environment, or the defaults when it cannot be read.
+///
+/// A shell that refused to open its window over a malformed environment variable would be a
+/// shell that fails for a reason no window can explain; the defaults are stated, the failure is
+/// reported on the trace, and the window opens.
+priv fn load_config() -> bloodflow.config.Config needs { std.sys.Env, std.sys.Stdio } {
+    let loaded: std.Result<bloodflow.config.Config, bloodflow.config.ConfigError> = try {
+        std.Result.Ok { value: bloodflow.config.from_env(bloodflow.config.Config.default())? }
+    } catch {
+        err => std.Result.Err { error: err },
+    }
+    match loaded {
+        .Ok { value } => value,
+        .Err { error } => {
+            std.sys.Stdio.eprintln(
+                "shell: config=invalid field=${error.field} message=${error.message}",
+            )
+            bloodflow.config.Config.default()
+        },
+    }
+}
+
+/// The settings a first launch runs under: the download directory from the configuration, or the
+/// `Downloads` folder under `home`; the concurrency from the configuration, clamped to what the
+/// application accepts; the shutdown policy from the configuration's delete-on-cancel.
+priv fn fallback_settings(
+    home: str,
+    config: bloodflow.config.Config,
+) -> bloodflow.desktop.Settings {
+    let directory: str = bloodflow.desktop.Settings.default_directory(
+        home, config.downloads.default_directory,
+    )
+    let settings: bloodflow.desktop.Settings =
+        bloodflow.desktop.Settings.defaults(directory)
+    settings.max_concurrent =
+        bloodflow.desktop.Settings.clamp_concurrent(config.downloads.max_concurrent_downloads)
+    settings.shutdown = if config.downloads.delete_temp_on_cancel {
+        bloodflow.desktop.ShutdownPolicy.DiscardPartials
+    } else {
+        bloodflow.desktop.ShutdownPolicy.KeepPartials
+    }
+    settings
+}
+
+/// Persists the queue, and the settings when they changed since they were last saved.
+///
+/// The queue is written after every event: the file is small, and a crash between events must
+/// not lose a download that was queued, finished or removed. The settings are written only when
+/// they changed — a theme toggle, today — because rewriting them on every click would churn a
+/// file nothing changed in. A failure to write is reported on the trace and the window stays
+/// open: a download manager that closes because its settings file is read-only has its
+/// priorities backwards. Returns the settings as last saved.
+priv fn persist(
+    screen: Screen,
+    settings_path: str,
+    queue_path: str,
+    move saved: bloodflow.desktop.Settings,
+) -> bloodflow.desktop.Settings needs { std.sys.Fs, std.sys.Stdio } {
+    if queue_path.len > 0u64 {
+        match try_save_queue(screen, queue_path) {
+            .Some(detail) => std.sys.Stdio.eprintln("shell: queue=unsaved reason=${detail}"),
+            .None => {},
+        }
+    }
+    let current: bloodflow.desktop.Settings = screen.controller.settings.clone()
+    if current == saved {
+        return saved
+    }
+    if settings_path.len == 0u64 {
+        return current
+    }
+    match try_save_settings(current, settings_path) {
+        .Some(detail) => {
+            std.sys.Stdio.eprintln("shell: settings=unsaved reason=${detail}")
+            saved
+        },
+        .None => current,
+    }
+}
+
+/// The reason saving the queue failed, or `None` when it reached the disk.
+priv fn try_save_queue(screen: Screen, path: str) -> Option<str> needs { std.sys.Fs } {
+    let saved: std.Result<(), bloodflow.disk.DiskError> = try {
+        bloodflow.desktop.QueueFile.save(screen.controller, path)?
+        std.Result.Ok { value: () }
+    } catch {
+        err => std.Result.Err { error: err },
+    }
+    match saved {
+        .Ok { .. } => .None,
+        .Err { error } => .Some(bloodflow.disk.DiskError.text(error)),
+    }
+}
+
+/// The reason saving the settings failed, or `None` when they reached the disk.
+priv fn try_save_settings(
+    settings: bloodflow.desktop.Settings,
+    path: str,
+) -> Option<str> needs { std.sys.Fs } {
+    let saved: std.Result<(), bloodflow.disk.DiskError> = try {
+        bloodflow.desktop.Settings.save(settings, path)?
+        std.Result.Ok { value: () }
+    } catch {
+        err => std.Result.Err { error: err },
+    }
+    match saved {
+        .Ok { .. } => .None,
+        .Err { error } => .Some(bloodflow.disk.DiskError.text(error)),
     }
 }
 
@@ -122,10 +270,11 @@ pub fn run() -> u8
 /// The paint list is built from the screen's view, and the renderer's damage rule decides whether
 /// anything changed since the last frame shown: an unchanged frame is not re-presented, and the
 /// expensive rasterize only runs when the frame is owed. Returns whether the frame is on screen:
-/// true when nothing was owed, or when the present succeeded.
-priv fn present_frame(mut screen: Screen, mut window: bloodflow.platform.Window) -> bool
+/// true when nothing was owed, or when the present succeeded. `live` is the pump's live handle,
+/// so a row whose transfer is running shows the progress it last reported.
+priv fn present_frame(mut screen: Screen, mut window: bloodflow.platform.Window, live: bloodflow.desktop.PumpLive) -> bool
     needs { bloodflow.platform.Xlib, std.Unsafe } {
-    let paints: Vec<bloodflow.render.Paint> = Screen.view_paints(screen)
+    let paints: Vec<bloodflow.render.Paint> = Screen.view_paints(screen, live)
     if !Screen.needs_repaint(screen, paints) {
         return true
     }
@@ -200,7 +349,9 @@ priv fn smoke(mut window: bloodflow.platform.Window, adapter: str, display: str,
         "shell: window id=${handle} size=${size.width}x${size.height} min=${bloodflow.platform.MIN_WIDTH}x${bloodflow.platform.MIN_HEIGHT} title=${window.title()}",
     )
     Screen.signal(mut screen, bloodflow.window.Signal.Show)
-    let presented: bool = present_frame(mut screen, mut window)
+    let live: bloodflow.desktop.PumpLive = bloodflow.desktop.PumpLive.new()
+    let presented: bool = present_frame(mut screen, mut window, live)
+    bloodflow.desktop.PumpLive.release(move live)
     if presented {
         std.sys.Stdio.eprintln("shell: painted=yes color=${background}")
     } else {
@@ -221,9 +372,22 @@ priv fn smoke(mut window: bloodflow.platform.Window, adapter: str, display: str,
 /// recovery from either is a fresh render, and the loop still blocks between events — nothing here
 /// polls, and an idle window costs an idle CPU. A click activates what it lands on; a key arrives
 /// only as a raw keycode the shell cannot translate, so it is reported and left alone rather than
-/// guessed at.
-priv fn serve(mut window: bloodflow.platform.Window, adapter: str, display: str, mut screen: Screen, background: u32) -> u8
-    needs { std.sys.Env, std.sys.Stdio, bloodflow.platform.Xlib, std.Unsafe } {
+/// guessed at. After every event the queue is persisted, and the settings when they changed, so a
+/// crash between events loses no download the person queued, finished or removed.
+priv fn serve(
+    mut window: bloodflow.platform.Window,
+    adapter: str,
+    display: str,
+    mut screen: Screen,
+    background: u32,
+    settings_path: str,
+    queue_path: str,
+    saved_settings: bloodflow.desktop.Settings,
+) -> u8
+    needs {
+        std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Stdio,
+        bloodflow.platform.Xlib, bloodflow.storage.StorageSink, std.Unsafe,
+    } {
     let size: bloodflow.platform.Extent = window.size()
     let handle: u64 = window.handle()
     let budget: u64 = budget_of(DEFAULT_BUDGET)
@@ -232,7 +396,8 @@ priv fn serve(mut window: bloodflow.platform.Window, adapter: str, display: str,
         "shell: window id=${handle} size=${size.width}x${size.height} min=${bloodflow.platform.MIN_WIDTH}x${bloodflow.platform.MIN_HEIGHT} title=${window.title()}",
     )
     Screen.signal(mut screen, bloodflow.window.Signal.Show)
-    let presented: bool = present_frame(mut screen, mut window)
+    let live: bloodflow.desktop.PumpLive = bloodflow.desktop.PumpLive.new()
+    let presented: bool = present_frame(mut screen, mut window, live)
     if presented {
         std.sys.Stdio.eprintln("shell: painted=yes color=${background}")
     } else {
@@ -240,6 +405,7 @@ priv fn serve(mut window: bloodflow.platform.Window, adapter: str, display: str,
     }
 
     let handled: u64 = 0u64
+    let saved: bloodflow.desktop.Settings = saved_settings.clone()
     while !bloodflow.window.State.is_closing(screen.state) && handled < budget && window.is_open() {
         let event: bloodflow.platform.NativeEvent = window.next()
         let name: str = bloodflow.platform.NativeEvent.key(event)
@@ -262,7 +428,8 @@ priv fn serve(mut window: bloodflow.platform.Window, adapter: str, display: str,
                 Screen.signal(mut screen, bloodflow.window.Signal.FocusLost)
             },
             .Clicked { x, y, button } => {
-                Screen.click(mut screen, x, y, button)
+                let stamp: u64 = bloodflow.runtime.now_ms()
+                Screen.click(mut screen, x, y, button, stamp)
             },
             .KeyPressed { keycode } => {
                 std.sys.Stdio.eprintln("shell: key=untranslated keycode=${keycode}")
@@ -275,9 +442,11 @@ priv fn serve(mut window: bloodflow.platform.Window, adapter: str, display: str,
             },
             _ => {},
         }
-        let _ = present_frame(mut screen, mut window)
+        let _ = present_frame(mut screen, mut window, live)
+        saved = persist(screen, settings_path, queue_path, move saved)
         handled = handled + 1u64
     }
+    bloodflow.desktop.PumpLive.release(move live)
     let closing: bool = bloodflow.window.State.is_closing(screen.state)
     std.sys.Stdio.eprintln("shell: loop handled=${handled} size=${screen.width}x${screen.height} closing=${yes(closing)}")
     report_closed(mut window, handled)

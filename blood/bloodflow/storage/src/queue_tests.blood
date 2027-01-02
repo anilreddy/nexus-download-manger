@@ -1,0 +1,179 @@
+/// The persisted queue, as text: what survives a round trip, and what is refused instead.
+namespace bloodflow.storage;
+
+/// One complete record, as a test would write it.
+priv fn sample() -> QueueRecord {
+    QueueRecord {
+        id: 1u64,
+        url: "http://127.0.0.1:8080/ubuntu.iso",
+        directory: "/tmp/bloodflow-downloads",
+        filename: "ubuntu.iso",
+        state: .Paused,
+        expected: .Some(896u64),
+        written: 89u64,
+        order: 0u64,
+        created_ms: 1767360000000u64,
+        completed_ms: .None,
+        error: .None,
+    }
+}
+
+test "a record survives being written and read back, field for field" {
+    let record: QueueRecord = sample()
+    let decoded: Decoded = QueueFile.decode(QueueFile.encode(vec_of(record)))
+    assert decoded.refused == 0u64
+    assert decoded.records.len() == 1u64
+    let back: QueueRecord = decoded.records[0]
+    assert back.id == 1u64
+    assert back.url == "http://127.0.0.1:8080/ubuntu.iso"
+    assert back.directory == "/tmp/bloodflow-downloads"
+    assert back.filename == "ubuntu.iso"
+    assert back.state is .Paused
+    assert back.expected == .Some(896u64)
+    assert back.written == 89u64
+    assert back.order == 0u64
+    assert back.created_ms == 1767360000000u64
+    assert back.completed_ms is .None
+    assert back.error is .None
+}
+
+/// `records` with one record in it.
+priv fn vec_of(move record: QueueRecord) -> Vec<QueueRecord> {
+    let out: Vec<QueueRecord> = Vec.new()
+    out.push(record)
+    out
+}
+
+test "an empty queue is a banner and nothing else, and reads back empty" {
+    let empty: Vec<QueueRecord> = Vec.new()
+    let text: str = QueueFile.encode(empty)
+    assert text == "bloodflow-queue-v1\n"
+    let decoded: Decoded = QueueFile.decode(text)
+    assert decoded.refused == 0u64
+    assert decoded.records.len() == 0u64
+}
+
+test "a file with the wrong banner is refused whole, not half trusted" {
+    let decoded: Decoded = QueueFile.decode("bloodflow-queue-v2\nid=1\n")
+    assert decoded.records.len() == 0u64
+    assert decoded.refused == 1u64
+    let empty: Decoded = QueueFile.decode("")
+    assert empty.records.len() == 0u64
+    assert empty.refused == 1u64
+}
+
+test "a corrupt record is refused and the records beside it still recover" {
+    let good: QueueRecord = sample()
+    let broken: str = "id=2\nurl=http://127.0.0.1:8080/broken.bin\ndirectory=/tmp/x\nfilename=broken.bin\nstatus=not-a-state\nwritten=0\norder=1\ncreated_ms=1767360000000\n"
+    let text: str = std.text.with_capacity(512u64)
+    text.push(QUEUE_BANNER)
+    text.push("\n")
+    text.push(QueueRecord.encode(good))
+    text.push("\n")
+    text.push(broken)
+    let decoded: Decoded = QueueFile.decode(text)
+    assert decoded.records.len() == 1u64
+    assert decoded.records[0].id == 1u64
+    assert decoded.refused == 1u64
+}
+
+test "a record that disagrees with itself is refused" {
+    let too_many: QueueRecord = sample()
+    too_many.written = 900u64
+    let encoded: str = QueueRecord.encode(too_many)
+    let lines: Vec<str> = split_lines_for_test(encoded)
+    assert QueueRecord.decode(lines) is .None
+
+    let zero_id: QueueRecord = sample()
+    zero_id.id = 0u64
+    assert QueueRecord.decode(split_lines_for_test(QueueRecord.encode(zero_id))) is .None
+
+    let bad_name: QueueRecord = sample()
+    bad_name.filename = "../escape.bin"
+    assert QueueRecord.decode(split_lines_for_test(QueueRecord.encode(bad_name))) is .None
+
+    let bad_number: str = "id=lots\nurl=http://example.org/a.bin\ndirectory=/tmp/x\nfilename=a.bin\nstatus=queued\nwritten=0\norder=0\ncreated_ms=1\n"
+    assert QueueRecord.decode(split_lines_for_test(bad_number)) is .None
+
+    let unknown_key: str = "id=1\nurl=http://example.org/a.bin\ndirectory=/tmp/x\nfilename=a.bin\nstatus=queued\nwritten=0\norder=0\ncreated_ms=1\nfuture_key=yes\n"
+    assert QueueRecord.decode(split_lines_for_test(unknown_key)) is .None
+
+    let missing_field: str = "id=1\nurl=http://example.org/a.bin\ndirectory=/tmp/x\nfilename=a.bin\nstatus=queued\nwritten=0\norder=0\n"
+    assert QueueRecord.decode(split_lines_for_test(missing_field)) is .None
+}
+
+/// `text` as lines, the way the file reader splits it.
+priv fn split_lines_for_test(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= text.len {
+        let at_end: bool = i == text.len
+        if at_end || text.byte(i) == 10u8 {
+            let length: u64 = if at_end { 0u64 } else { i - start }
+            if i > start {
+                out.push(text[start..start + length].clone())
+            }
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+test "a repeated identifier refuses the second record, not the first" {
+    let first: QueueRecord = sample()
+    let second: QueueRecord = sample()
+    second.url = "http://127.0.0.1:8080/other.bin"
+    second.filename = "other.bin"
+    second.order = 1u64
+    let records: Vec<QueueRecord> = Vec.new()
+    records.push(first)
+    records.push(second)
+    let decoded: Decoded = QueueFile.decode(QueueFile.encode(records))
+    assert decoded.records.len() == 1u64
+    assert decoded.records[0].filename == "ubuntu.iso"
+    assert decoded.refused == 1u64
+}
+
+test "a download that was moving comes back paused, and nothing else moves" {
+    assert QueueState.restored(.Downloading) is .Paused
+    assert QueueState.restored(.Queued) is .Queued
+    assert QueueState.restored(.Paused) is .Paused
+    assert QueueState.restored(.Completed) is .Completed
+    assert QueueState.restored(.Failed) is .Failed
+    assert QueueState.key(.Downloading) == "downloading"
+    assert QueueState.of("downloading") == .Some(.Downloading)
+    assert QueueState.of("running") is .None
+}
+
+test "a failure sentence and its timestamps survive the round trip" {
+    let failed: QueueRecord = sample()
+    failed.state = .Failed
+    failed.written = 89u64
+    failed.completed_ms = .None
+    failed.error = .Some("the server closed the connection after 89 bytes")
+    let decoded: Decoded = QueueFile.decode(QueueFile.encode(vec_of(failed)))
+    assert decoded.refused == 0u64
+    assert decoded.records.len() == 1u64
+    assert decoded.records[0].state is .Failed
+    assert decoded.records[0].error == .Some("the server closed the connection after 89 bytes")
+    assert decoded.records[0].written == 89u64
+
+    let done: QueueRecord = sample()
+    done.state = .Completed
+    done.written = 896u64
+    done.completed_ms = .Some(1767360001000u64)
+    let finished: Decoded = QueueFile.decode(QueueFile.encode(vec_of(done)))
+    assert finished.records[0].state is .Completed
+    assert finished.records[0].completed_ms == .Some(1767360001000u64)
+}
+
+test "a line break in a failure sentence becomes spacing, not a broken record" {
+    let failed: QueueRecord = sample()
+    failed.state = .Failed
+    failed.error = .Some("first line\nsecond line")
+    let decoded: Decoded = QueueFile.decode(QueueFile.encode(vec_of(failed)))
+    assert decoded.refused == 0u64
+    assert decoded.records[0].error == .Some("first line second line")
+}

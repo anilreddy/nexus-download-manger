@@ -39,9 +39,13 @@ limitation is fixable inside this workspace or waits on the language and its sta
 
 - The queue, priority, retry and lifecycle **models** are complete and tested, and the **pipeline**
   drives them through `bloodflow.transport.HttpFetch`, which is a mock transport.
-- The **real** engine (`bloodflow.download`) is not wired to those models: no task id, no progress
-  event, no state transition is produced by a real transfer. Two well-tested halves,
-  an unimplemented join.
+- The **real** engine (`bloodflow.download`) is wired to the desktop queue: the pump in
+  `bloodflow.desktop` drives queued downloads through `start` → `complete` (and the resumed
+  pair where a recovery record exists), and the shell's Start / Cancel / Remove / Retry act
+  on it (`phase2-http-wiring.md`). It is still not wired to the pipeline models
+  (`bloodflow.http` collection, priority, ordering): no task id, no progress event, no state
+  transition is produced by a real transfer for those models. Two well-tested halves, an
+  unimplemented join — narrower now than it was.
 - `bloodflow.app` is a bootstrap program. It prints what it is and shuts down; it has no download verb.
 
 ## 4. Behaviour that is refused rather than supported
@@ -96,11 +100,17 @@ The code is written against these, and the three OS jobs of `blood-ci.yml` run t
 - **No live hover or press.** The platform delivers no pointer-motion, button-release or wheel
   events, so `Screen.hover` — implemented and tested — has no production caller yet, and a click
   activates in one step. Hover and press visuals are computed and tested, and stay off live.
-- **No download engine in the shell.** Starting a queued download needs the engine, cancelling
-  one needs the filesystem capability to discard staging files, and opening a file needs a
-  platform file-open; the shell owns none of those yet, so Start (on a queued entry), Cancel and
-  Open are refused rather than faked. The context menu's items are not bound to commands yet, and
-  there is no Torrents section in the section model.
+- **The download engine is wired into the shell, with the gaps named in
+  `phase2-http-wiring.md`.** Start drives the queue pump through the real engine, Cancel /
+  Remove / Retry work, the queue persists and recovers paused, and settings load and save.
+  Live in-transfer progress and mid-transfer cancel and pause are real through the pump's
+  chunked finish — each stored window is reported in the live handle, and a cancel or pause
+  asked through it stops the transfer at the next window — but the live window cannot show
+  or act on them mid-transfer yet: the shell drives the pump from its event loop, a run
+  blocks that loop until the transfer answers, and keys still arrive untranslated. Open is
+  still a no-op — no platform file-open exists — and the renderer does not yet draw the
+  dialog's typed URL or its refusal. The context menu's items are not bound to commands yet,
+  and there is no Torrents section in the section model.
 - **No WCAG claim.** Legibility is checked as Rec. 601 luma separation, not as a contrast ratio: the
   ratio needs the sRGB curve raised to 2.4, and this workspace has no floating point. The floors are
   stated in `theme.blood` and the tests assert them; they are not a certification.

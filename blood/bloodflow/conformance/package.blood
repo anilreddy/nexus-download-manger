@@ -9,11 +9,11 @@
 Package {
     name: "bloodflow.conformance"
     entry: "bloodflow.conformance.main"
-    caps: [.Clock, .Env, .Stdio]
+    caps: [.Clock, .Env, .Fs, .Net, .Stdio]
     deps: [
         Dep { name: "bloodflow.config", caps: [] }
-        Dep { name: "bloodflow.engine", caps: [] }
+        Dep { name: "bloodflow.engine", caps: [.Clock, .Fs, .Net] }
         Dep { name: "bloodflow.runtime", caps: [.Clock, .Stdio] }
-        Dep { name: "bloodflow.session", caps: [.Clock, .Env, .Stdio] }
+        Dep { name: "bloodflow.session", caps: [.Clock, .Env, .Fs, .Net, .Stdio] }
     ]
 }

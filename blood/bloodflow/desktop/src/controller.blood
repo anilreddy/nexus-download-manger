@@ -28,6 +28,11 @@ pub struct Entry {
     pub expected: Option<u64>,
     pub error: Option<str>,
     pub order: u64,
+    /// When the download was queued, in milliseconds since the epoch: the creation time the
+    /// persisted queue record carries, so a restart can show it rather than invent it.
+    pub created_ms: u64,
+    /// When the download completed, when it did: a failed or unfinished entry has none.
+    pub completed_ms: Option<u64>,
 }
 
 /// The application's queue and the settings it runs under.
@@ -113,7 +118,29 @@ pub fn copy_of(e: Entry) -> Entry {
             .Some(detail) => .Some(detail.clone()),
         },
         order: e.order,
+        created_ms: e.created_ms,
+        completed_ms: e.completed_ms,
     }
+}
+
+/// A controller holding `entries`, with the next identifier after the highest one present.
+///
+/// The recovery path: entries read back from the persisted queue keep their identifiers, their
+/// order and their timestamps, and a new download is numbered after all of them rather than
+/// colliding with one. Callers hand in entries they have already validated; this only numbers.
+pub fn Controller.restore(settings: Settings, move entries: Vec<Entry>) -> Controller {
+    let next: u64 = 1u64
+    for i in 0..entries.len() {
+        if entries[i].id >= next {
+            next = entries[i].id + 1u64
+        }
+    }
+    Controller { settings: settings.clone(), entries: entries, next_id: next }
+}
+
+/// The published path of `e`: where its finished file lives, when it has one.
+pub fn published_path(e: Entry) -> str {
+    std.path.join(e.directory, e.filename)
 }
 
 /// The position `id` holds among the queued downloads, counting from one.
@@ -174,8 +201,9 @@ pub fn suggested_name(url: str) -> Option<str> {
 ///
 /// The URL is validated by the engine's own parser before it reaches this queue, so a request the
 /// transfer would refuse is refused here, in the engine's own words, and nothing is queued that cannot
-/// start.
-pub fn Controller.add(c: Controller, url: str) -> Added {
+/// start. `at_ms` is the creation time the entry carries into the persisted queue: the caller
+/// stamps it, because this queue holds no clock of its own.
+pub fn Controller.add(c: Controller, url: str, at_ms: u64) -> Added {
     if c.settings.directory.len == 0u64 {
         return Added.Refused { reason: "Choose a folder to download into first." }
     }
@@ -217,6 +245,8 @@ pub fn Controller.add(c: Controller, url: str) -> Added {
         expected: .None,
         error: .None,
         order: order,
+        created_ms: at_ms,
+        completed_ms: .None,
     })
     let next: Controller = Controller {
         settings: c.settings.clone(),
@@ -245,6 +275,8 @@ priv fn with_status(e: Entry, status: bloodflow.ui.Status) -> Entry {
             .Some(detail) => .Some(detail.clone()),
         },
         order: e.order,
+        created_ms: e.created_ms,
+        completed_ms: e.completed_ms,
     }
 }
 
@@ -273,7 +305,9 @@ priv fn replaced(c: Controller, at: u64, replacement: Entry) -> Controller {
             kept.push(copy_of(c.entries[i]))
         }
     }
-    Controller { settings: c.settings.clone(), entries: kept, next_id: c.next_id }
+    Controller {
+        settings: c.settings.clone(), entries: kept, next_id: c.next_id,
+    }
 }
 
 /// The destination the engine is given for `e`.
@@ -341,6 +375,8 @@ pub fn Controller.start(c: Controller, id: u64) -> Option<Started>
         expected: entry.expected,
         error: .None,
         order: entry.order,
+        created_ms: entry.created_ms,
+        completed_ms: entry.completed_ms,
     }
     return .Some(Started { controller: replaced(c, at, updated), begun: begun })
 }
@@ -354,23 +390,92 @@ pub struct Finished {
 }
 
 /// Finishes a started download with the engine's answer.
-pub fn Controller.complete(c: Controller, id: u64, move begun: bloodflow.download.Begun) -> Finished
-    needs { std.sys.Net, bloodflow.storage.StorageSink } {
+///
+/// `at_ms` stamps the completion time when the engine says the download completed; a failure
+/// leaves the entry without one, so a later retry cannot inherit a completion it never reached.
+/// The `Dns` need is the redirect hop's: `finish` follows one, which dials again.
+pub fn Controller.complete(
+    c: Controller,
+    id: u64,
+    move begun: bloodflow.download.Begun,
+    at_ms: u64,
+) -> Finished needs { std.sys.Dns, std.sys.Fs, std.sys.Net, bloodflow.storage.StorageSink } {
     let result: bloodflow.download.DownloadResult = bloodflow.download.finish(move begun)
-    record(c, id, move result)
+    record(c, id, move result, at_ms)
+}
+
+/// Finishes a started download in windows, reporting each one as it is stored and asking after
+/// each whether the transfer is still wanted.
+///
+/// This is the chunked finish the pump drives: the progress hook records each stored window's
+/// bytes, rate and estimate in the caller's live handle, where [[PumpLive.progress]] reads them,
+/// and the stop hook reads the cancel and pause flags [[PumpLive.request_cancel]] and
+/// [[PumpLive.request_pause]] set. The hooks close over the shared state only — they read no
+/// clock, open no socket and touch no file. The transfer still settles through [[record]], so a
+/// chunked download and a blocking one cannot disagree about what its answer writes into the
+/// queue.
+pub fn Controller.complete_chunked(
+    c: Controller,
+    id: u64,
+    move begun: bloodflow.download.Begun,
+    at_ms: u64,
+    live: PumpLive,
+) -> Finished needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, bloodflow.storage.StorageSink } {
+    PumpLive.begin(live, id)
+    let result: bloodflow.download.DownloadResult = bloodflow.download.finish_chunked(
+        move begun,
+        |p: bloodflow.download.ChunkProgress| {
+            std.sync.Mutex.with<PumpLiveState, ()>(live.state, |mut st: PumpLiveState| {
+                st.progress = .Some(p)
+            })
+        },
+        |_p: bloodflow.download.ChunkProgress| -> bloodflow.download.PumpDecision {
+            std.sync.Mutex.with<PumpLiveState, bloodflow.download.PumpDecision>(live.state, |mut st: PumpLiveState| -> bloodflow.download.PumpDecision {
+                if st.cancel_requested {
+                    .Cancel
+                } else if st.pause_requested {
+                    .Pause
+                } else {
+                    .Continue
+                }
+            })
+        },
+    )
+    PumpLive.clear(live)
+    record(c, id, move result, at_ms)
 }
 
 /// Records the engine's answer on the row `id`, whatever produced it.
 ///
 /// One function for both shapes of exchange, so a resumed download and a fresh one cannot disagree about
-/// what "completed" writes into the queue.
-fn record(c: Controller, id: u64, move result: bloodflow.download.DownloadResult) -> Finished {
+/// what "completed" writes into the queue. The status is the outcome's own: completed, paused, or failed
+/// for anything else. A pause is not a failure, so it carries no error. A cancellation removes the row —
+/// the person asked for it to go — and the partial file and its record go with it when the shutdown
+/// policy says so: that deletion is the settlement, after the transfer has stopped, never under one
+/// still running.
+fn record(
+    c: Controller,
+    id: u64,
+    move result: bloodflow.download.DownloadResult,
+    at_ms: u64,
+) -> Finished needs { std.sys.Fs } {
     let at: u64 = index_of(c, id)
     if at >= c.entries.len() {
         return Finished { controller: c.clone(), result: result }
     }
+    if result.outcome is .Cancelled {
+        let entry: Entry = copy_of(c.entries[at])
+        let discard: bool = c.settings.shutdown is .DiscardPartials
+        let next: Controller = Controller.remove(c, id)
+        if discard {
+            bloodflow.disk.remove_quiet(partial_of(entry))
+            bloodflow.disk.remove_quiet(record_of(entry))
+        }
+        return Finished { controller: next, result: result }
+    }
     let entry: Entry = copy_of(c.entries[at])
     let done: bool = result.is_completed()
+    let paused: bool = result.outcome is .Paused
     let detail: str = match result.error {
         .None => result.message.clone(),
         .Some(cause) => cause.message.clone(),
@@ -380,11 +485,19 @@ fn record(c: Controller, id: u64, move result: bloodflow.download.DownloadResult
         url: entry.url.clone(),
         directory: entry.directory.clone(),
         filename: entry.filename.clone(),
-        status: if done { bloodflow.ui.Status.Completed } else { bloodflow.ui.Status.Failed },
+        status: if done {
+            bloodflow.ui.Status.Completed
+        } else if paused {
+            bloodflow.ui.Status.Paused
+        } else {
+            bloodflow.ui.Status.Failed
+        },
         written: result.progress.written,
         expected: result.progress.expected,
-        error: if done { .None } else { .Some(detail) },
+        error: if done || paused { .None } else { .Some(detail) },
         order: entry.order,
+        created_ms: entry.created_ms,
+        completed_ms: if done { .Some(at_ms) } else { entry.completed_ms },
     }
     Finished { controller: replaced(c, at, updated), result: result }
 }
@@ -409,6 +522,8 @@ pub fn Controller.pause(c: Controller, id: u64) -> Controller {
         expected: entry.expected,
         error: entry.error,
         order: entry.order,
+        created_ms: entry.created_ms,
+        completed_ms: entry.completed_ms,
     })
 }
 
@@ -433,10 +548,12 @@ pub fn Controller.resume(c: Controller, id: u64) -> Controller {
         expected: entry.expected,
         error: .None,
         order: entry.order,
+        created_ms: entry.created_ms,
+        completed_ms: entry.completed_ms,
     })
 }
 
-/// Removes a download from the list.
+/// Removes `id` from the list.
 ///
 /// A file that was published is never deleted by this: removing a download from a list is not the same
 /// as deleting what a person downloaded, and the two are separate actions everywhere else too.
@@ -451,7 +568,28 @@ pub fn Controller.remove(c: Controller, id: u64) -> Controller {
             kept.push(copy_of(c.entries[i]))
         }
     }
-    Controller { settings: c.settings.clone(), entries: kept, next_id: c.next_id }
+    Controller {
+        settings: c.settings.clone(), entries: kept, next_id: c.next_id,
+    }
+}
+
+/// Removes `id` from the list and deletes its published file, when it has one.
+///
+/// This is the confirmed delete, not the list removal: the shell only calls it after the person
+/// confirmed, in the dialog flow. A row that never published — queued, paused, failed, or still
+/// downloading — has no published file to delete, so only the row goes; a staging file beside it is
+/// not touched either, because deleting a download is not cancelling one and the partial may be
+/// what a later resume continues from.
+pub fn Controller.delete_downloaded(c: Controller, id: u64) -> Controller needs { std.sys.Fs } {
+    let at: u64 = index_of(c, id)
+    if at >= c.entries.len() {
+        return c.clone()
+    }
+    let entry: Entry = copy_of(c.entries[at])
+    if entry.status is .Completed {
+        bloodflow.disk.remove_quiet(published_path(entry))
+    }
+    Controller.remove(c, id)
 }
 
 /// What clearing the finished downloads produced.
@@ -619,9 +757,48 @@ pub fn Controller.complete_resumed(
     c: Controller,
     id: u64,
     move begun: bloodflow.download.ResumeBegun,
-) -> Finished needs { std.sys.Fs, std.sys.Net } {
+    at_ms: u64,
+) -> Finished needs { std.sys.Dns, std.sys.Fs, std.sys.Net } {
     let result: bloodflow.download.DownloadResult = bloodflow.download.finish_resume(move begun)
-    record(c, id, move result)
+    record(c, id, move result, at_ms)
+}
+
+/// Finishes a resumable exchange in windows: the chunked form of [[Controller.complete_resumed]].
+///
+/// The hooks are [[Controller.complete_chunked]]'s — each stored window is reported in the shared
+/// live state, and the stop hook reads the cancel and pause flags — and the settlement is the same
+/// [[record]]. The difference is the exchange's own: a stop keeps the partial file and its recovery
+/// record, so a paused transfer continues where it stopped and a cancelled one is deleted or kept
+/// by the shutdown policy, instead of the fresh path's abort.
+pub fn Controller.complete_resumed_chunked(
+    c: Controller,
+    id: u64,
+    move begun: bloodflow.download.ResumeBegun,
+    at_ms: u64,
+    live: PumpLive,
+) -> Finished needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net } {
+    PumpLive.begin(live, id)
+    let result: bloodflow.download.DownloadResult = bloodflow.download.finish_resume_chunked(
+        move begun,
+        |p: bloodflow.download.ChunkProgress| {
+            std.sync.Mutex.with<PumpLiveState, ()>(live.state, |mut st: PumpLiveState| {
+                st.progress = .Some(p)
+            })
+        },
+        |_p: bloodflow.download.ChunkProgress| -> bloodflow.download.PumpDecision {
+            std.sync.Mutex.with<PumpLiveState, bloodflow.download.PumpDecision>(live.state, |mut st: PumpLiveState| -> bloodflow.download.PumpDecision {
+                if st.cancel_requested {
+                    .Cancel
+                } else if st.pause_requested {
+                    .Pause
+                } else {
+                    .Continue
+                }
+            })
+        },
+    )
+    PumpLive.clear(live)
+    record(c, id, move result, at_ms)
 }
 
 /// What cancelling a download produced.
@@ -634,10 +811,14 @@ pub struct Cancelled {
 
 /// Removes `id` from the queue, and its staging file when the policy says to.
 ///
-/// Cancelling is the queue's act, not the engine's: an exchange already inside `finish` cannot be
-/// interrupted — the body loop has no cancel hook — so a cancelled row is simply gone, and the answer
-/// that arrives afterwards is recorded nowhere. That is stated rather than hidden, and it is why the
-/// policy is a parameter: whether the bytes already stored survive the decision belongs to the person.
+/// Cancelling is the queue's act, not the engine's, and it settles a download that has not started:
+/// a queued, paused or failed row is simply gone, and its staging file and recovery record go with
+/// it when the policy says so. A download whose transfer is already running cannot be settled from
+/// here — its thread owns the exchange until the next chunk boundary — so cancelling one of those
+/// asks for the stop through the pump's live handle, [[PumpLive.request_cancel]], and the pump
+/// settles the row and applies the policy to the partial once the transfer has stopped. Deleting
+/// the staging file under a running transfer would only have the next append recreate it, and the
+/// policy would be defeated by the bytes that arrive afterwards.
 ///
 /// The recovery record goes with the file it describes. A record with no staging file beside it is a
 /// promise about bytes that do not exist, and the next resume would refuse the row for the right reason

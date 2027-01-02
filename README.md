@@ -5,14 +5,18 @@
   <img src="assets/icons/bloodflow-app.svg" alt="BloodFlow application icon" width="116">
 </picture>
 
-<h1>BloodFlow Download Manager</h1>
+<h1>BloodFlow</h1>
 
-<p><strong>Downloads in motion.</strong></p>
+<p><strong>A native download manager for Windows, macOS and Linux.</strong></p>
 
-<p><em>Powered by Blood</em></p>
+<p>Real transfers, honest progress, and downloads that survive an interruption — written in Blood,
+with no browser engine in the middle.</p>
 
-A desktop download manager for Windows, macOS and Linux, written in Blood — the design system, the
-queue and the transfer path are built and tested; the window is not there yet.
+<p>
+  <a href="blood/docs/README.md"><img src="https://img.shields.io/badge/docs-Read_the_docs-D92D3E?style=flat-square&labelColor=101014" alt="Read the docs"></a>
+  <a href="https://github.com/anilreddy/BloodFlow"><img src="https://img.shields.io/github/stars/anilreddy/BloodFlow?style=flat-square&labelColor=101014&color=D92D3E" alt="Star on GitHub"></a>
+  <a href="CONTRIBUTING.md"><img src="https://img.shields.io/badge/contributing-Get_involved-D92D3E?style=flat-square&labelColor=101014" alt="Contribute"></a>
+</p>
 
 [![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux-D92D3E?style=flat-square&labelColor=101014)](#platform-support)
 [![Language](https://img.shields.io/badge/language-Blood-D92D3E?style=flat-square&labelColor=101014)](blood/workspace.blood)
@@ -20,8 +24,13 @@ queue and the transfer path are built and tested; the window is not there yet.
 [![Blood foundation](https://github.com/anilreddy/BloodFlow/actions/workflows/blood-ci.yml/badge.svg?branch=blood)](https://github.com/anilreddy/BloodFlow/actions/workflows/blood-ci.yml)
 
 **Pre-release. No build has been published, and nothing is downloadable yet.** The first release is
-gated on a native window, verified transfers and real platform packages — see the
+gated on verified transfers and real platform packages — see the
 [release plan](blood/docs/bloodflow-release-plan.md).
+
+<img src="blood/docs/assets/bloodflow-ui.png" alt="The BloodFlow window on Linux: sidebar, download list and toolbar" width="1180">
+
+<p><em>The BloodFlow window on Linux (X11), showing the download list empty state. Text is drawn as
+placeholder bars until a font engine lands.</em></p>
 
 </div>
 

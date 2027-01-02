@@ -6,8 +6,8 @@ namespace bloodflow.engine;
 /// Blood has no trait objects. A `service` is the language's polymorphism: the application
 /// declares `needs { DownloadEngine }`, the root of the program supplies one `layer`, and the
 /// provider is chosen at compile time. `DownloadEngine.Memory` is the deterministic conformance
-/// fixture; Phase 2 adds `DownloadEngine.Http` next to it, and `DownloadEngine.Swarm` after that,
-/// without changing a single caller.
+/// fixture; Phase 2 adds the HTTP provider (`bloodflow.download.DownloadEngine.Http`) next
+/// to it, and `DownloadEngine.Swarm` after that, without changing a single caller.
 ///
 /// Responsibilities are split by the Phase 0 contract:
 ///
@@ -79,7 +79,8 @@ pub service DownloadEngine default DownloadEngine.Absent {
 /// It is the service default, so a program that provides no engine still compiles and every
 /// command is refused with `provider_unavailable` instead of being silently accepted. Phase 1's
 /// `bloodflow.app.main` runs with exactly this provider; Phase 2 changes its `initialize` into a
-/// mandatory start-up step and supplies `DownloadEngine.Http` instead.
+/// mandatory start-up step and supplies the HTTP provider
+/// (`bloodflow.download.DownloadEngine.Http`) instead.
 pub layer DownloadEngine.Absent: DownloadEngine {
     fn initialize() -> bloodflow.core.ProviderInfo fails { bloodflow.core.EngineError } {
         fail absent_error()

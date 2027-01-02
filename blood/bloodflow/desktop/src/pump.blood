@@ -1,0 +1,297 @@
+/// The queue pump: the controller's queue, driven through the engine one exchange at a time.
+///
+/// The pump is the only place that calls `Controller.start` / `complete` and `start_resumed` /
+/// `complete_resumed` in sequence, so the shell never touches transfer internals and the UI
+/// never invents progress: a row moves when the engine says it moved, and the pump reports what
+/// the engine reported. It runs in queue order, starts only what `max_concurrent` allows, and
+/// keeps going after a failure — one failed download does not stop the queue behind it.
+///
+/// One exchange at a time, start then finish: `finish` streams the body in windows through the
+/// chunked finish, reporting each stored window in the caller's live handle and asking after
+/// each whether the transfer is still wanted. While a transfer runs, nothing else in this thread
+/// runs with it — not the window, not another transfer — so the live window still repaints only
+/// after the run returns, and a click still cannot land mid-transfer there; what the chunked
+/// finish buys is that the progress is real while it runs, and a stop asked for from another
+/// thread — a test, or a pump driven on one — stops the transfer at the next window instead of
+/// waiting for the body to end. The concurrency setting is still honoured: `begin_next` only
+/// starts what `next_ready` offers, which is nothing once `max_concurrent` are running, so a
+/// run never has more than the setting allows in flight; with a blocking finish that number is
+/// one at a time, and the rest wait their turn.
+namespace bloodflow.desktop;
+
+/// The live state of the transfer the pump is running, if any: the latest report its chunked
+/// finish made, and whether it has been asked to stop. Single-slot, because the pump runs one
+/// transfer at a time: a transfer sets it when it starts and clears it when it settles, so a
+/// request that lands between transfers is dropped rather than stopping a transfer it was never
+/// aimed at.
+pub struct PumpLiveState {
+    /// The entry whose transfer is running, when one is.
+    pub active: Option<u64>,
+    /// The latest chunk report of the running transfer, when one has stored a window.
+    pub progress: Option<bloodflow.download.ChunkProgress>,
+    /// Whether the running transfer has been asked to stop and be cancelled.
+    pub cancel_requested: bool,
+    /// Whether the running transfer has been asked to stop and checkpoint.
+    pub pause_requested: bool,
+}
+
+/// A live state with no transfer running and nothing asked for.
+pub fn PumpLiveState.empty() -> PumpLiveState {
+    PumpLiveState {
+        active: .None,
+        progress: .None,
+        cancel_requested: false,
+        pause_requested: false,
+    }
+}
+
+/// The pump's live handle: the shared state of the transfer running now.
+///
+/// The handle is a mutex the CALLER owns — the shell's event loop, or a test — and passes into
+/// the pump: the chunked finish's hooks close over it, a cancel or pause asked for from another
+/// thread sets a flag in it, and a row reads the latest report from it. It is linear, like every
+/// mutex here: the owner consumes it with [[PumpLive.release]] when the pump will not run again.
+/// It never lives inside the queue or the screen: a value that holds one could not be dropped,
+/// copied or ignored the way queues and screens are, and the controller's whole value style
+/// depends on that.
+pub struct PumpLive {
+    /// The shared state itself; the chunked finish's hooks close over it, everyone else uses
+    /// the `PumpLive` helpers.
+    pub state: std.sync.Mutex<PumpLiveState>,
+}
+
+/// A new live handle, owned by the caller.
+pub fn PumpLive.new() -> PumpLive {
+    PumpLive { state: std.sync.Mutex.new<PumpLiveState>(PumpLiveState.empty()) }
+}
+
+/// Consumes `live`: the pump will not run again under it.
+pub fn PumpLive.release(move live: PumpLive) {
+    let _ = std.sync.Mutex.into_inner(move live.state)
+}
+
+/// Marks `id`'s transfer as the running one, with no stop asked for and nothing reported yet:
+/// the state a chunked finish starts from. A request that arrived before the transfer started
+/// is dropped here — it was aimed at no running transfer.
+pub fn PumpLive.begin(live: PumpLive, id: u64) {
+    std.sync.Mutex.with<PumpLiveState, ()>(live.state, |mut st: PumpLiveState| {
+        st.active = .Some(id)
+        st.progress = .None
+        st.cancel_requested = false
+        st.pause_requested = false
+    })
+}
+
+/// Clears the running transfer: nothing is running, nothing was reported, nothing was asked
+/// for. A request that arrives after the transfer stopped is dropped here, with the state it
+/// was aimed at.
+pub fn PumpLive.clear(live: PumpLive) {
+    std.sync.Mutex.with<PumpLiveState, ()>(live.state, |mut st: PumpLiveState| {
+        st.active = .None
+        st.progress = .None
+        st.cancel_requested = false
+        st.pause_requested = false
+    })
+}
+
+/// Asks the transfer of `id` that is running now to stop and be cancelled.
+///
+/// The request is a flag in the shared live state, which the running transfer's stop hook reads
+/// at the next chunk boundary: the transfer stops at the next stored window, the pump settles
+/// the row as cancelled, and the partial goes or stays by the shutdown policy. It only lands on
+/// a transfer that is running: a request that arrives when none is — between transfers, or
+/// before the first window — is dropped when the next transfer starts, because it was aimed at
+/// a transfer, not at a row. Cancelling a row that has not started stays [[Controller.cancel]]'s
+/// job, which removes the row at once.
+pub fn PumpLive.request_cancel(live: PumpLive, id: u64) {
+    std.sync.Mutex.with<PumpLiveState, ()>(live.state, |mut st: PumpLiveState| {
+        match st.active {
+            .Some(running) => {
+                if running == id {
+                    st.cancel_requested = true
+                }
+            },
+            .None => (),
+        }
+    })
+}
+
+/// Asks the transfer of `id` that is running now to stop and checkpoint.
+///
+/// The same flag mechanism as [[PumpLive.request_cancel]]: the stop hook reads it at the next
+/// chunk boundary, the transfer stops, and the row settles as paused with its partial file and
+/// recovery record kept, so the next attempt continues where this one stopped. A request that
+/// arrives when no transfer of `id` is running is dropped, as a cancel request is.
+pub fn PumpLive.request_pause(live: PumpLive, id: u64) {
+    std.sync.Mutex.with<PumpLiveState, ()>(live.state, |mut st: PumpLiveState| {
+        match st.active {
+            .Some(running) => {
+                if running == id {
+                    st.pause_requested = true
+                }
+            },
+            .None => (),
+        }
+    })
+}
+
+/// The latest chunk report of the transfer of `id` running now, when one has stored a window:
+/// real bytes over a real clock, the rate the sampler measured and the estimate it made — never
+/// invented. `None` when no transfer of `id` is running, or it has stored nothing yet.
+pub fn PumpLive.progress(live: PumpLive, id: u64) -> Option<bloodflow.download.ChunkProgress> {
+    std.sync.Mutex.with<PumpLiveState, Option<bloodflow.download.ChunkProgress>>(live.state, |mut st: PumpLiveState| -> Option<bloodflow.download.ChunkProgress> {
+        match st.active {
+            .Some(running) => {
+                if running == id {
+                    st.progress
+                } else {
+                    .None
+                }
+            },
+            .None => .None,
+        }
+    })
+}
+
+/// A started exchange, in whichever shape it started: a fresh one, or one continued from a
+/// recovery record.
+pub enum PumpBegun {
+    /// A fresh exchange, started by [[Controller.start]].
+    Fresh {
+        /// The engine's handle: pass it to [[Controller.complete]].
+        begun: bloodflow.download.Begun,
+    },
+    /// A continued exchange, started by [[Controller.start_resumed]].
+    Resumed {
+        /// The engine's resumable handle: pass it to [[Controller.complete_resumed]].
+        begun: bloodflow.download.ResumeBegun,
+    },
+}
+
+/// What beginning the next download produced: the queue that says it runs, and the exchange.
+pub struct PumpStarted {
+    /// The queue, with the entry marked as downloading.
+    pub controller: Controller,
+    /// The entry the exchange belongs to.
+    pub id: u64,
+    /// The started exchange, in whichever shape it started.
+    pub begun: PumpBegun,
+    /// Whether the exchange continues a recovery record, rather than starting fresh.
+    pub resumed: bool,
+}
+
+/// Starts the next download the queue may run, or `None` when there is none.
+///
+/// Every attempt goes through the resumed pair, fresh or not: with nothing to continue it sends
+/// the same plain `GET` the fresh pair would — no range is asked for when no bytes are stored —
+/// and on a transfer failure after bytes were stored it keeps the partial file and its recovery
+/// record, so the retry continues where the failure stopped instead of restarting from zero. A
+/// failure before any byte was stored leaves nothing to continue — a refused dial, a refused
+/// status, a validation refusal — and the retry restarts from zero, correctly, because there is
+/// nothing to resume. The resumed shape is the only one `begin_next` returns, so the caller
+/// finishes it the same way it started; the fresh shape stays for callers that drive
+/// [[Controller.start]] directly.
+pub fn Pump.begin_next(c: Controller) -> Option<PumpStarted>
+    needs { std.sys.Dns, std.sys.Fs, std.sys.Net } {
+    let id: u64 = match Controller.next_ready(c) {
+        .None => return .None,
+        .Some(found) => found,
+    }
+    match Controller.start_resumed(c, id) {
+        .None => .None,
+        .Some(resumed) => {
+            let exchange: Resumed = resumed
+            .Some(PumpStarted {
+                controller: exchange.controller,
+                id: id,
+                begun: .Resumed { begun: exchange.begun },
+                resumed: true,
+            })
+        },
+    }
+}
+
+/// What finishing one pumped exchange produced.
+pub struct PumpFinished {
+    /// The queue, with the engine's answer recorded.
+    pub controller: Controller,
+    /// The engine's own result.
+    pub result: bloodflow.download.DownloadResult,
+}
+
+/// Finishes a started exchange in windows, under `live`, with the engine's answer.
+///
+/// The chunk loop the seam promised: each stored window is reported in the live handle, where a
+/// row reads it, and after each window the transfer asks whether it is still wanted — a cancel
+/// or pause asked for through the handle stops it at the next window. `begin_next`, `run`, the
+/// shell and every test keep calling it as they did, with the live handle added: the caller owns
+/// the handle and releases it when the pump will not run again.
+pub fn Pump.finish(c: Controller, id: u64, move begun: PumpBegun, at_ms: u64, live: PumpLive) -> PumpFinished
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, bloodflow.storage.StorageSink } {
+    let exchange: PumpBegun = begun
+    match exchange {
+        .Fresh { begun: fresh } => {
+            let started: bloodflow.download.Begun = fresh
+            let done: Finished = Controller.complete_chunked(c, id, started, at_ms, live)
+            PumpFinished { controller: done.controller, result: done.result }
+        },
+        .Resumed { begun: resumed } => {
+            let continued: bloodflow.download.ResumeBegun = resumed
+            let done: Finished = Controller.complete_resumed_chunked(c, id, continued, at_ms, live)
+            PumpFinished { controller: done.controller, result: done.result }
+        },
+    }
+}
+
+/// What one run of the pump did.
+pub struct PumpReport {
+    /// The queue after the run.
+    pub controller: Controller,
+    /// How many exchanges were started.
+    pub started: u64,
+    /// How many completed.
+    pub completed: u64,
+    /// How many failed.
+    pub failed: u64,
+}
+
+/// Drives every queued download through the engine, in queue order, until none is ready.
+///
+/// A failure does not stop the queue: the row is recorded failed and the next ready download
+/// starts. An empty queue, or one with nothing startable, is a run that started nothing. The
+/// run returns when the queue is drained — so the caller is the window's event loop, which
+/// blocks for the run and repaints after it. `live` is the caller's live handle: each transfer
+/// reports its windows into it and reads its stop flags from it, and the caller releases it
+/// when the pump will not run again.
+pub fn Pump.run(c: Controller, at_ms: u64, live: PumpLive) -> PumpReport
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, bloodflow.storage.StorageSink } {
+    let current: Controller = c.clone()
+    let started: u64 = 0u64
+    let completed: u64 = 0u64
+    let failed: u64 = 0u64
+    let more: bool = true
+    while more {
+        match Pump.begin_next(current) {
+            .None => more = false,
+            .Some(next) => {
+                let exchange: PumpStarted = next
+                started = started + 1u64
+                let finished: PumpFinished = Pump.finish(
+                    exchange.controller, exchange.id, exchange.begun, at_ms, live,
+                )
+                if finished.result.is_completed() {
+                    completed = completed + 1u64
+                } else {
+                    failed = failed + 1u64
+                }
+                current = finished.controller
+            },
+        }
+    }
+    PumpReport {
+        controller: current,
+        started: started,
+        completed: completed,
+        failed: failed,
+    }
+}

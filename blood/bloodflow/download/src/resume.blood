@@ -22,6 +22,15 @@ namespace bloodflow.download;
 pub struct ResumePlan {
     /// Where the request went and what it asked for.
     pub target: Target,
+    /// The URL the caller originally asked for. Redirect hops change `target` but never this:
+    /// the recovery record is written and checked against it, so a later attempt that asks for
+    /// the same URL finds the partial the redirect's bytes belong to.
+    pub identity_url: str,
+    /// The connect timeout for every dial this exchange makes, in milliseconds.
+    pub connect_timeout_ms: u64,
+    /// The request timeout this exchange was given, in milliseconds. Recorded, not enforced:
+    /// the standard library offers no read or transfer deadline, so reads are unbounded.
+    pub request_timeout_ms: u64,
     /// The directory the file is written into.
     pub directory: str,
     /// The plain file name inside it.
@@ -68,9 +77,30 @@ pub fn begin_resume(
     limits: bloodflow.wire.Limits,
     window: u64,
 ) -> ResumeBegun needs { std.sys.Dns, std.sys.Fs, std.sys.Net } {
+    begin_resume_with_timeouts(
+        url, destination, policy, limits, window,
+        default_connect_timeout_ms(), default_request_timeout_ms(),
+    )
+}
+
+/// [[begin_resume]] with the timeouts stated: the connect timeout bounds every dial this
+/// exchange makes, through `bloodflow.net.Connection.open_with_timeout`; the request timeout is
+/// recorded on the plan and not enforced, because the standard library offers no read or
+/// transfer deadline. The defaults are the config values [[default_connect_timeout_ms]] and
+/// [[default_request_timeout_ms]] state.
+pub fn begin_resume_with_timeouts(
+    url: str,
+    destination: bloodflow.http.Destination,
+    policy: bloodflow.storage.OverwritePolicy,
+    limits: bloodflow.wire.Limits,
+    window: u64,
+    connect_timeout_ms: u64,
+    request_timeout_ms: u64,
+) -> ResumeBegun needs { std.sys.Dns, std.sys.Fs, std.sys.Net } {
     let attempt: std.Result<ResumeBegun, FetchError> = try {
         let begun: ResumeBegun = dial_resume(
             url.clone(), destination, policy, limits, window,
+            connect_timeout_ms, request_timeout_ms,
         )?
         std.Result.Ok { value: begun }
     } catch {
@@ -89,6 +119,8 @@ fn dial_resume(
     policy: bloodflow.storage.OverwritePolicy,
     limits: bloodflow.wire.Limits,
     window: u64,
+    connect_timeout_ms: u64,
+    request_timeout_ms: u64,
 ) -> ResumeBegun needs { std.sys.Dns, std.sys.Fs, std.sys.Net } fails { FetchError } {
     let target: Target = Target.parse(url.clone())?
     if target.secure {
@@ -200,7 +232,9 @@ fn dial_resume(
         err => fail FetchError.from_network(err),
     }
     let connection: bloodflow.net.Connection = try {
-        let opened: bloodflow.net.Connection = bloodflow.net.Connection.open(endpoint)?
+        let opened: bloodflow.net.Connection = bloodflow.net.Connection.open_with_timeout(
+            endpoint, connect_deadline(connect_timeout_ms),
+        )?
         opened
     } catch {
         err => fail FetchError.from_network(err),
@@ -221,7 +255,10 @@ fn dial_resume(
     ResumeBegun.Ready {
         connection: connection,
         plan: ResumePlan {
-            target: target,
+            target: target.clone(),
+            identity_url: target.url.clone(),
+            connect_timeout_ms: connect_timeout_ms,
+            request_timeout_ms: request_timeout_ms,
             directory: directory,
             filename: filename,
             limits: limits,
@@ -263,32 +300,114 @@ fn wipe(path: str) needs { std.sys.Fs } {
 }
 
 /// Reads the response and continues the download, or reports why it stopped.
+///
+/// A redirect is followed, not refused, under the same rules as [[finish]]: http-to-http hops
+/// only, at most five, resolved against the URL asked for, loops and `https` targets refused.
+/// The record stays under the identity URL the caller asked for, never under a hop's URL.
 pub fn finish_resume(move begun: ResumeBegun)
-    -> DownloadResult needs { std.sys.Fs, std.sys.Net } {
+    -> DownloadResult needs { std.sys.Dns, std.sys.Fs, std.sys.Net } {
     match begun {
         .Refused { url, error } => refused_result(url, error),
-        .Ready { connection, plan } => resume_respond(move connection, plan),
+        .Ready { connection, plan } => {
+            let seen: Vec<str> = Vec.new()
+            seen.push(plan.identity_url.clone())
+            resume_respond(move connection, plan, 0u64, seen)
+        }
     }
 }
 
-/// The rest of the exchange, once the request is on the wire.
-fn resume_respond(move connection: bloodflow.net.Connection, plan: ResumePlan)
-    -> DownloadResult needs { std.sys.Fs, std.sys.Net } {
+/// The rest of the exchange, once the request is on the wire, with the redirect chain so far.
+fn resume_respond(
+    move connection: bloodflow.net.Connection,
+    plan: ResumePlan,
+    hops: u64,
+    visited: Vec<str>,
+) -> DownloadResult needs { std.sys.Dns, std.sys.Fs, std.sys.Net } {
+    let seen: Vec<str> = visited.clone()
+    seen.push(plan.target.url.clone())
     match bloodflow.wire.ResponseStream.open(move connection, plan.limits) {
         .Failed { error } => {
             let failure: FetchError = FetchError.from_protocol(error)
             resume_stopped(plan, failure, 0u64, 0u64, .None, .None, .None)
         }
-        .Ready { head, stream } => resume_head(move stream, head, plan),
+        .Ready { head, stream } => resume_head(move stream, head, plan, hops, seen),
     }
 }
 
-/// The status line's verdict for a resumable exchange.
+/// Begins the resumed exchange a redirect hop asks for: the same partial file, record, range and
+/// validators, under the new URL. The file name is the plan's own — a hop never renames the file
+/// — and the identity URL is unchanged, so the record the hop's bytes leave behind is still
+/// found by an attempt that asks for the URL the caller originally asked for.
+fn follow_resume(url: str, plan: ResumePlan)
+    -> std.Result<ResumeBegun, FetchError> needs { std.sys.Dns, std.sys.Net } {
+    let attempt: std.Result<ResumeBegun, FetchError> = try {
+        let target: Target = Target.parse(url.clone())?
+        if target.secure {
+            fail FetchError.TlsUnavailable { host: target.host.clone() }
+        }
+        let endpoint: bloodflow.net.Endpoint = try {
+            let parsed: bloodflow.net.Endpoint =
+                bloodflow.net.Endpoint.parse(target.host.clone(), target.port)?
+            parsed
+        } catch {
+            err => fail FetchError.from_network(err),
+        }
+        let connection: bloodflow.net.Connection = try {
+            let opened: bloodflow.net.Connection = bloodflow.net.Connection.open_with_timeout(
+                endpoint, connect_deadline(plan.connect_timeout_ms),
+            )?
+            opened
+        } catch {
+            err => fail FetchError.from_network(err),
+        }
+        let request: std.bytes.Bytes = if plan.stored == 0u64 {
+            get_bytes(target.clone())
+        } else {
+            get_range_bytes(
+                target.clone(), plan.asked, Validators.if_range(plan.validators.clone()),
+            )
+        }
+        try {
+            bloodflow.net.Connection.send_all(connection, request.view_of())?
+        } catch {
+            err => {
+                bloodflow.net.Connection.close(move connection)
+                fail FetchError.from_network(err)
+            }
+        }
+        let next: ResumePlan = ResumePlan {
+            target: target,
+            identity_url: plan.identity_url.clone(),
+            connect_timeout_ms: plan.connect_timeout_ms,
+            request_timeout_ms: plan.request_timeout_ms,
+            directory: plan.directory.clone(),
+            filename: plan.filename.clone(),
+            limits: plan.limits,
+            window: plan.window,
+            part_path: plan.part_path.clone(),
+            final_path: plan.final_path.clone(),
+            record_path: plan.record_path.clone(),
+            stored: plan.stored,
+            total: plan.total,
+            validators: plan.validators.clone(),
+            asked: plan.asked,
+            restart: plan.restart,
+        }
+        std.Result.Ok { value: ResumeBegun.Ready { connection: connection, plan: next } }
+    } catch {
+        err => std.Result.Err { error: err },
+    }
+    attempt
+}
+
+/// The status line's verdict for a resumable exchange, with the redirect chain so far.
 fn resume_head(
     move stream: bloodflow.wire.ResponseStream,
     head: bloodflow.wire.Head,
     plan: ResumePlan,
-) -> DownloadResult needs { std.sys.Fs, std.sys.Net } {
+    hops: u64,
+    visited: Vec<str>,
+) -> DownloadResult needs { std.sys.Dns, std.sys.Fs, std.sys.Net } {
     let status: u16 = bloodflow.wire.Head.status_code(head)
     if status == 206u16 {
         match bloodflow.wire.Head.get(head, "content-range") {
@@ -351,12 +470,234 @@ fn resume_head(
         // is abandoned rather than appended to.
         begin_from_zero(move stream, head, plan)
     } else {
-        let reason: str = bloodflow.wire.Head.reason(head)
-        let location: Option<str> = bloodflow.wire.Head.get(head, "location")
-        bloodflow.wire.ResponseStream.close(move stream)
-        let failure: FetchError = status_refusal(status, reason, location)
-        range_stopped(plan, failure, head)
+        match head_verdict(head.clone(), plan.target.url.clone(), hops, visited.clone()) {
+            .Stream => {
+                // Unreachable: every success status is handled above. Refuse it rather
+                // than stream a body this branch was not asked to stream.
+                let reason: str = bloodflow.wire.Head.reason(head)
+                let location: Option<str> = bloodflow.wire.Head.get(head, "location")
+                bloodflow.wire.ResponseStream.close(move stream)
+                let failure: FetchError = status_refusal(status, reason, location)
+                range_stopped(plan, failure, head)
+            }
+            .Follow { url } => {
+                bloodflow.wire.ResponseStream.close(move stream)
+                let kept: ResumePlan = plan.clone()
+                match follow_resume(url, plan) {
+                    .Ok { value: next } => resume_respond_hops(move next, hops + 1u64, visited),
+                    .Err { error } => resume_stopped(
+                        kept, error, 0u64, 0u64, .None, .Some(head.clone()), .None,
+                    ),
+                }
+            }
+            .Refuse { error } => {
+                bloodflow.wire.ResponseStream.close(move stream)
+                range_stopped(plan, error, head)
+            }
+        }
     }
+}
+
+/// [[resume_respond]] for a hop already begun: the visited chain carries the identity URL and
+/// every hop before this one, so a hop back to any of them is a loop.
+fn resume_respond_hops(
+    move begun: ResumeBegun,
+    hops: u64,
+    visited: Vec<str>,
+) -> DownloadResult needs { std.sys.Dns, std.sys.Fs, std.sys.Net } {
+    match begun {
+        .Refused { url, error } => refused_result(url, error),
+        .Ready { connection, plan } => resume_respond(move connection, plan, hops, visited),
+    }
+}
+
+/// Reads the response and continues the download in windows, reporting each stored window and
+/// consulting the stop hook after each one, or reports why it stopped.
+///
+/// The contract is [[finish_chunked]]'s, for a resumed exchange: `on_chunk` is called once per
+/// window actually appended, with the progress as it stood after that append — `received` the
+/// bytes this attempt moved, `written` the bytes the file now holds including the partial,
+/// `expected` the length the server promised, `chunks` the windows appended this attempt — and
+/// `should_stop` is consulted before the first read and after every report. A stop closes the
+/// connection and answers the stop's outcome with the partial file and its recovery record kept,
+/// so the next attempt resumes from where this one stopped; nothing is published and nothing is
+/// discarded. The hooks are called on the calling thread, one at a time, in order, and must not
+/// read a clock, open a socket or touch a file. Redirects follow the same rules as
+/// [[finish_resume]].
+pub fn finish_resume_chunked(
+    move begun: ResumeBegun,
+    on_chunk: (ChunkProgress) -> () from { on_chunk },
+    should_stop: (ChunkProgress) -> PumpDecision from { should_stop },
+) -> DownloadResult needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net } {
+    let timer: std.time.Timer = std.time.Timer.start()
+    match begun {
+        .Refused { url, error } => refused_result(url, error),
+        .Ready { connection, plan } => {
+            let seen: Vec<str> = Vec.new()
+            seen.push(plan.identity_url.clone())
+            resume_respond_chunked(move connection, plan, 0u64, seen, timer, on_chunk, should_stop)
+        }
+    }
+}
+
+/// The rest of the chunked resumed exchange, once a request is on the wire.
+fn resume_respond_chunked(
+    move connection: bloodflow.net.Connection,
+    plan: ResumePlan,
+    hops: u64,
+    visited: Vec<str>,
+    timer: std.time.Timer,
+    on_chunk: (ChunkProgress) -> () from { on_chunk },
+    should_stop: (ChunkProgress) -> PumpDecision from { should_stop },
+) -> DownloadResult needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net } {
+    let seen: Vec<str> = visited.clone()
+    seen.push(plan.target.url.clone())
+    match bloodflow.wire.ResponseStream.open(move connection, plan.limits) {
+        .Failed { error } => {
+            let failure: FetchError = FetchError.from_protocol(error)
+            resume_stopped(plan, failure, 0u64, 0u64, .None, .None, .None)
+        }
+        .Ready { head, stream } => resume_head_chunked(
+            move stream, head, plan, hops, seen, timer, on_chunk, should_stop,
+        ),
+    }
+}
+
+/// The status line's verdict for a chunked resumable exchange, with the redirect chain so far.
+/// The verdicts are [[resume_head]]'s; only the body is streamed in windows, with the hooks.
+fn resume_head_chunked(
+    move stream: bloodflow.wire.ResponseStream,
+    head: bloodflow.wire.Head,
+    plan: ResumePlan,
+    hops: u64,
+    visited: Vec<str>,
+    timer: std.time.Timer,
+    on_chunk: (ChunkProgress) -> () from { on_chunk },
+    should_stop: (ChunkProgress) -> PumpDecision from { should_stop },
+) -> DownloadResult needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net } {
+    let status: u16 = bloodflow.wire.Head.status_code(head)
+    if status == 206u16 {
+        match bloodflow.wire.Head.get(head, "content-range") {
+            .None => {
+                bloodflow.wire.ResponseStream.close(move stream)
+                let failure: FetchError = FetchError.RangeRejected {
+                    detail: "a partial response stated no content range",
+                }
+                return range_stopped(plan, failure, head)
+            }
+            .Some(text) => {
+                let parsed: std.Result<ContentRange, RangeError> = try {
+                    std.Result.Ok { value: ContentRange.parse(text.clone())? }
+                } catch {
+                    err => std.Result.Err { error: err },
+                }
+                match parsed {
+                    .Err { error } => {
+                        bloodflow.wire.ResponseStream.close(move stream)
+                        let failure: FetchError = FetchError.RangeRejected {
+                            detail: RangeError.text(error),
+                        }
+                        return range_stopped(plan, failure, head)
+                    }
+                    .Ok { value } => {
+                        if !ContentRange.answers(value, plan.asked, plan.total) {
+                            bloodflow.wire.ResponseStream.close(move stream)
+                            let failure: FetchError = FetchError.RangeRejected {
+                                detail: mismatch_detail(plan.asked, plan.total, value),
+                            }
+                            return range_stopped(plan, failure, head)
+                        }
+                        let remote: Validators = validators_of(head.clone())
+                        let verdict: Identity = Validators.compare(
+                            plan.validators.clone(), remote.clone(),
+                        )
+                        if verdict is .Changed {
+                            bloodflow.wire.ResponseStream.close(move stream)
+                            let failure: FetchError = FetchError.Recovery {
+                                code: "resource_changed",
+                                detail: changed_detail(plan.validators.clone(), remote),
+                            }
+                            return range_stopped(plan, failure, head)
+                        }
+                        let total: Option<u64> = value.total
+                        stream_range_chunked(
+                            move stream, head, plan, total, .Some(value),
+                            timer, on_chunk, should_stop,
+                        )
+                    }
+                }
+            }
+        }
+    } else if status == 416u16 {
+        bloodflow.wire.ResponseStream.close(move stream)
+        let failure: FetchError = FetchError.RangeNotSatisfiable {
+            detail: range_unsatisfiable_detail(plan.stored, plan.total),
+        }
+        range_stopped(plan, failure, head)
+    } else if status >= 200u16 && status < 300u16 {
+        // Not 206: the server ignored the range, or refused the guard and sent the whole
+        // resource. Either way the partial describes a resource this response may not be, so it
+        // is abandoned rather than appended to.
+        begin_from_zero_chunked(move stream, head, plan, timer, on_chunk, should_stop)
+    } else {
+        match head_verdict(head.clone(), plan.target.url.clone(), hops, visited.clone()) {
+            .Stream => {
+                let reason: str = bloodflow.wire.Head.reason(head)
+                let location: Option<str> = bloodflow.wire.Head.get(head, "location")
+                bloodflow.wire.ResponseStream.close(move stream)
+                let failure: FetchError = status_refusal(status, reason, location)
+                range_stopped(plan, failure, head)
+            }
+            .Follow { url } => {
+                bloodflow.wire.ResponseStream.close(move stream)
+                let kept: ResumePlan = plan.clone()
+                match follow_resume(url, plan) {
+                    .Ok { value: next } => resume_respond_chunked_hops(
+                        move next, hops + 1u64, visited, timer, on_chunk, should_stop,
+                    ),
+                    .Err { error } => resume_stopped(
+                        kept, error, 0u64, 0u64, .None, .Some(head.clone()), .None,
+                    ),
+                }
+            }
+            .Refuse { error } => {
+                bloodflow.wire.ResponseStream.close(move stream)
+                range_stopped(plan, error, head)
+            }
+        }
+    }
+}
+
+/// [[resume_respond_chunked]] for a hop already begun.
+fn resume_respond_chunked_hops(
+    move begun: ResumeBegun,
+    hops: u64,
+    visited: Vec<str>,
+    timer: std.time.Timer,
+    on_chunk: (ChunkProgress) -> () from { on_chunk },
+    should_stop: (ChunkProgress) -> PumpDecision from { should_stop },
+) -> DownloadResult needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net } {
+    match begun {
+        .Refused { url, error } => refused_result(url, error),
+        .Ready { connection, plan } => resume_respond_chunked(
+            move connection, plan, hops, visited, timer, on_chunk, should_stop,
+        ),
+    }
+}
+
+/// Writes the body from byte zero in windows, discarding whatever partial file was there.
+fn begin_from_zero_chunked(
+    move stream: bloodflow.wire.ResponseStream,
+    head: bloodflow.wire.Head,
+    plan: ResumePlan,
+    timer: std.time.Timer,
+    on_chunk: (ChunkProgress) -> () from { on_chunk },
+    should_stop: (ChunkProgress) -> PumpDecision from { should_stop },
+) -> DownloadResult needs { std.sys.Clock, std.sys.Fs, std.sys.Net } {
+    discard(plan.record_path.clone())
+    let expected: Option<u64> = bloodflow.wire.Head.expected(head)
+    let restarting: ResumePlan = restarting_plan(plan)
+    stream_range_chunked(move stream, head, restarting, expected, .None, timer, on_chunk, should_stop)
 }
 
 /// A range exchange that stopped before a byte was written: nothing to record, and the head kept.
@@ -381,6 +722,9 @@ fn begin_from_zero(
 fn restarting_plan(plan: ResumePlan) -> ResumePlan {
     ResumePlan {
         target: plan.target.clone(),
+        identity_url: plan.identity_url.clone(),
+        connect_timeout_ms: plan.connect_timeout_ms,
+        request_timeout_ms: plan.request_timeout_ms,
         directory: plan.directory.clone(),
         filename: plan.filename.clone(),
         limits: plan.limits,
@@ -518,6 +862,189 @@ fn stream_range(
     }
 }
 
+/// Appends the body to the partial file in windows, reporting each stored window and
+/// consulting the stop hook after each one.
+///
+/// The loop is [[stream_range]] with the reporting added: the same file contract, the same
+/// length checks and the same endings for every failure `finish_resume` can report. The one
+/// difference is the stop: the hook is consulted before the first read and after every stored
+/// window, and a stop closes the connection and answers the stop's outcome with the partial
+/// file and its recovery record kept, so the next attempt resumes from where this one stopped.
+/// A stop before the first read leaves the partial exactly as it was found.
+fn stream_range_chunked(
+    move stream: bloodflow.wire.ResponseStream,
+    head: bloodflow.wire.Head,
+    plan: ResumePlan,
+    total: Option<u64>,
+    range: Option<ContentRange>,
+    timer: std.time.Timer,
+    on_chunk: (ChunkProgress) -> () from { on_chunk },
+    should_stop: (ChunkProgress) -> PumpDecision from { should_stop },
+) -> DownloadResult needs { std.sys.Clock, std.sys.Fs, std.sys.Net } {
+    let plan: ResumePlan = plan_adopting(plan, validators_of(head.clone()), total)
+    let from: u64 = plan.stored
+    let window: std.bytes.Bytes = std.bytes.Bytes.with_capacity(plan.window)
+    let current: bloodflow.wire.ResponseStream = stream
+    let kept: Option<bloodflow.wire.Head> = .Some(head.clone())
+    let written: u64 = 0u64
+    let sequence: u64 = 0u64
+    let at_start: ChunkProgress = ChunkProgress.of(
+        0u64, from, total, 0u64, std.time.Timer.elapsed_ns(timer),
+    )
+    match should_stop(at_start) {
+        .Continue => (),
+        .Cancel => {
+            bloodflow.wire.ResponseStream.close(move current)
+            return resume_stopped(
+                plan,
+                FetchError.Cancelled {
+                    detail: "the transfer was cancelled before the first byte was read",
+                },
+                0u64, 0u64, total, kept, range,
+            )
+        }
+        .Pause => {
+            bloodflow.wire.ResponseStream.close(move current)
+            return resume_stopped(
+                plan,
+                FetchError.Paused {
+                    detail: "the transfer was paused before the first byte was read",
+                },
+                0u64, 0u64, total, kept, range,
+            )
+        }
+    }
+    if from == 0u64 {
+        // A body written from zero starts a new file: whatever partial was there described a
+        // resource this response is not, so it is removed rather than appended to.
+        let prepared: std.Result<bool, bloodflow.disk.DiskError> = try {
+            let present: bool = bloodflow.disk.exists(plan.part_path.clone())?
+            if present {
+                bloodflow.disk.remove_quiet(plan.part_path.clone())
+            }
+            bloodflow.disk.create_empty(plan.part_path.clone())?
+            std.Result.Ok { value: true }
+        } catch {
+            err => std.Result.Err { error: err },
+        }
+        match prepared {
+            .Ok { .. } => (),
+            .Err { error } => {
+                bloodflow.wire.ResponseStream.close(move current)
+                let failure: FetchError = FetchError.StorageOpen {
+                    outcome: "disk_refused", detail: bloodflow.disk.DiskError.text(error),
+                }
+                return resume_stopped(plan, failure, 0u64, 0u64, .None, kept, .None)
+            }
+        }
+    }
+    let part_path: str = plan.part_path.clone()
+    loop {
+        window.clear()
+        match bloodflow.wire.ResponseStream.next(move current, mut window, plan.window) {
+            .Chunk { stream: next, length } => {
+                let appended: std.Result<u64, bloodflow.disk.DiskError> = try {
+                    std.Result.Ok {
+                        value: bloodflow.disk.append_bytes(
+                            part_path, window.view_of(),
+                        )?,
+                    }
+                } catch {
+                    err => std.Result.Err { error: err },
+                }
+                match appended {
+                    .Err { error } => {
+                        bloodflow.wire.ResponseStream.close(move next)
+                        let failure: FetchError = FetchError.StorageWrite {
+                            outcome: "disk_failed", detail: bloodflow.disk.DiskError.text(error),
+                        }
+                        return resume_stopped(
+                            plan, failure, written, sequence, total, kept, range,
+                        )
+                    }
+                    .Ok { value } => {
+                        if value != from + written + length {
+                            bloodflow.wire.ResponseStream.close(move next)
+                            let failure: FetchError = FetchError.StorageWrite {
+                                outcome: "append_mismatch",
+                                detail: "the file did not grow by the bytes received",
+                            }
+                            return resume_stopped(
+                            plan, failure, written, sequence, total, kept, range,
+                        )
+                        }
+                    }
+                }
+                written = written + length
+                sequence = sequence + 1u64
+                current = next
+                let received: u64 = bloodflow.wire.ResponseStream.received(current)
+                let progress: ChunkProgress = ChunkProgress.of(
+                    received, from + written, total, sequence,
+                    std.time.Timer.elapsed_ns(timer),
+                )
+                on_chunk(progress)
+                match should_stop(progress) {
+                    .Continue => (),
+                    .Cancel => {
+                        bloodflow.wire.ResponseStream.close(move current)
+                        return resume_stopped(
+                            plan,
+                            FetchError.Cancelled {
+                                detail: "the transfer was cancelled while the body was arriving",
+                            },
+                            written, sequence, total, kept, range,
+                        )
+                    }
+                    .Pause => {
+                        bloodflow.wire.ResponseStream.close(move current)
+                        return resume_stopped(
+                            plan,
+                            FetchError.Paused {
+                                detail: "the transfer was paused while the body was arriving",
+                            },
+                            written, sequence, total, kept, range,
+                        )
+                    }
+                }
+            }
+            .End { stream: next, total: received } => {
+                bloodflow.wire.ResponseStream.close(move next)
+                let stored: u64 = from + written
+                if received != written {
+                    let failure: FetchError = FetchError.LengthMismatch {
+                        expected: written, received: received,
+                    }
+                    return resume_stopped(
+                        plan, failure, written, sequence, total, kept, range,
+                    )
+                }
+                match total {
+                    .None => (),
+                    .Some(promised) => {
+                        if stored != promised {
+                            let failure: FetchError = FetchError.LengthMismatch {
+                                expected: promised, received: stored,
+                            }
+                            return resume_stopped(
+                            plan, failure, written, sequence, total, kept, range,
+                        )
+                        }
+                    }
+                }
+                return finalize_resume(plan, stored, written, total, sequence, kept, range)
+            }
+            .Failed { stream: next, error } => {
+                bloodflow.wire.ResponseStream.close(move next)
+                let failure: FetchError = FetchError.from_protocol(error)
+                return resume_stopped(
+                    plan, failure, written, sequence, total, kept, range,
+                )
+            }
+        }
+    }
+}
+
 /// Flushes, checks the final length and publishes — then, and only then, reports completion.
 fn finalize_resume(
     plan: ResumePlan,
@@ -613,7 +1140,7 @@ fn resume_stopped(
     let stored: u64 = plan.stored + written
     if stored > 0u64 {
         let kept: RecoveryRecord = RecoveryRecord {
-            url: plan.target.url.clone(),
+            url: plan.identity_url.clone(),
             directory: plan.directory.clone(),
             filename: plan.filename.clone(),
             total: total,
@@ -682,6 +1209,9 @@ fn plan_adopting(plan: ResumePlan, remote: Validators, total: Option<u64>) -> Re
     }
     ResumePlan {
         target: plan.target.clone(),
+        identity_url: plan.identity_url.clone(),
+        connect_timeout_ms: plan.connect_timeout_ms,
+        request_timeout_ms: plan.request_timeout_ms,
         directory: plan.directory.clone(),
         filename: plan.filename.clone(),
         limits: plan.limits,

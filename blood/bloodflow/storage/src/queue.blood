@@ -1,0 +1,497 @@
+/// The queue, persisted: one record per download, in text a person can read and a restart can trust.
+///
+/// The file is the settings file's shape — one `key=value` line per field, a blank line between
+/// records, a banner first — because the workspace already has one durable text format and a
+/// second one would be a second way to be wrong. It is not the recovery record: that file belongs
+/// to one partial file and its validators, and lives beside it; this file belongs to the queue,
+/// and a record here names the download whose recovery record is found by its file name.
+///
+/// A record is refused whole when it disagrees with itself — an unknown key, a missing field, a
+/// number that is not a number, a status that is not a status, a file name no platform would
+/// accept, bytes stored past the length promised, or an identifier already seen — and the rest of
+/// the file still recovers. A file whose banner is wrong is refused whole: nothing in it can be
+/// trusted, not even the records that look right. Refusal never stops start-up; the caller counts
+/// what was refused and says so.
+///
+/// What a record carries is what the queue needs to come back: the identifier, the URL, the
+/// destination, the file name, the state, the promised length, the bytes stored, the acceptance
+/// order, the creation and completion times, and the failure, when it failed. The resume
+/// validators — the etag, the last-modified — are not copied here: they live in the recovery
+/// record beside the partial file, which is the authority on what those bytes are, and copying
+/// them would let the two disagree. What this record says about resuming is the offset: the
+/// bytes stored, and the length they belong to.
+namespace bloodflow.storage;
+
+/// The banner a queue file starts with. A file that does not start with it is not a queue file.
+pub const QUEUE_BANNER: str = "bloodflow-queue-v1";
+
+/// The state a persisted record names: the queue's own states, in the words the file stores.
+@derive(std.Eq, Copy, Show)
+pub enum QueueState {
+    /// Waiting for its turn.
+    Queued,
+    /// Moving right now.
+    Downloading,
+    /// Stopped and resumable.
+    Paused,
+    /// Finished and published.
+    Completed,
+    /// Ended in a failure.
+    Failed,
+}
+
+/// The name a state is stored under.
+pub fn QueueState.key(s: QueueState) -> str {
+    match s {
+        .Queued => "queued",
+        .Downloading => "downloading",
+        .Paused => "paused",
+        .Completed => "completed",
+        .Failed => "failed",
+    }
+}
+
+/// The state a stored name means, or `None` when the name is not one.
+pub fn QueueState.of(text: str) -> Option<QueueState> {
+    if text == "queued" {
+        return .Some(QueueState.Queued)
+    }
+    if text == "downloading" {
+        return .Some(QueueState.Downloading)
+    }
+    if text == "paused" {
+        return .Some(QueueState.Paused)
+    }
+    if text == "completed" {
+        return .Some(QueueState.Completed)
+    }
+    if text == "failed" {
+        return .Some(QueueState.Failed)
+    }
+    .None
+}
+
+/// The state a record comes back as: a download that was moving when the application stopped is
+/// paused, never restarted. A restart that resumed transfers on its own would spend a person's
+/// bandwidth on downloads they never asked to continue, and a transfer interrupted mid-body has
+/// a partial file whose validators must be checked before anything is asked for again.
+pub fn QueueState.restored(s: QueueState) -> QueueState {
+    match s {
+        .Downloading => .Paused,
+        _ => s,
+    }
+}
+
+/// One download, as the queue file holds it.
+pub struct QueueRecord {
+    /// The identifier the queue gave it.
+    pub id: u64,
+    /// Where the bytes come from.
+    pub url: str,
+    /// Where they are stored.
+    pub directory: str,
+    /// The plain file name inside it.
+    pub filename: str,
+    /// Where it was in its life when the file was written.
+    pub state: QueueState,
+    /// The length the response promised, when it promised one.
+    pub expected: Option<u64>,
+    /// The bytes stored so far.
+    pub written: u64,
+    /// The acceptance order: the position the queue replays in.
+    pub order: u64,
+    /// When the download was queued, in milliseconds since the epoch.
+    pub created_ms: u64,
+    /// When it completed, when it did.
+    pub completed_ms: Option<u64>,
+    /// What failed, when it failed.
+    pub error: Option<str>,
+}
+
+/// What decoding a queue file produced: the records that could be trusted, and how many could not.
+pub struct Decoded {
+    /// The records that decoded, in file order.
+    pub records: Vec<QueueRecord>,
+    /// How many records were refused, counting a wrong banner as one refusal of the whole file.
+    pub refused: u64,
+}
+
+/// The record as the text the file holds: one `key=value` line per field, in a fixed order.
+pub fn QueueRecord.encode(r: QueueRecord) -> str {
+    let out: str = std.text.with_capacity(128u64 + r.url.len + r.directory.len + r.filename.len)
+    push_field(mut out, "id", number_text(r.id))
+    push_field(mut out, "url", clean(r.url))
+    push_field(mut out, "directory", clean(r.directory))
+    push_field(mut out, "filename", clean(r.filename))
+    push_field(mut out, "status", QueueState.key(r.state))
+    push_field(mut out, "expected", optional_number(r.expected))
+    push_field(mut out, "written", number_text(r.written))
+    push_field(mut out, "order", number_text(r.order))
+    push_field(mut out, "created_ms", number_text(r.created_ms))
+    push_field(mut out, "completed_ms", optional_number(r.completed_ms))
+    push_field(mut out, "error", match r.error {
+        .None => "",
+        .Some(detail) => clean(detail),
+    })
+    out
+}
+
+/// `out` with one `key=value` line appended.
+priv fn push_field(mut out: str, key: str, value: str) {
+    out.push(key)
+    out.push("=")
+    out.push(value)
+    out.push("\n")
+}
+
+/// `value` as decimal text.
+priv fn number_text(value: u64) -> str {
+    let out: str = std.text.with_capacity(20u64)
+    std.text.push_u64(mut out, value)
+    out
+}
+
+/// `value` as decimal text, or empty when there is none.
+priv fn optional_number(value: Option<u64>) -> str {
+    match value {
+        .None => "",
+        .Some(found) => number_text(found),
+    }
+}
+
+/// `value` with line breaks replaced by spaces.
+///
+/// A value is one line of the file, so a line break inside one would end the record early and
+/// turn the rest of it into lines no key owns. The fields this sanitizes are a URL, a directory,
+/// a file name and a failure sentence: none of them may hold a line break and still mean what the
+/// queue means by it — a file name with one cannot be queued at all — so the break is spacing,
+/// not information.
+priv fn clean(value: str) -> str {
+    let out: str = std.text.with_capacity(value.len)
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < value.len {
+        let b: u8 = value.byte(i)
+        if b == 10u8 || b == 13u8 {
+            if i > start {
+                out.push(value[start..i].clone())
+            }
+            out.push(" ")
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    if value.len > start {
+        out.push(value[start..value.len].clone())
+    }
+    out
+}
+
+/// The record `lines` describe, or `None` when they do not describe one.
+///
+/// Strict, on purpose: an unknown key, a repeated key, a missing required field, a number that
+/// is not a number, a status that is not a status, an empty URL or directory, a file name no
+/// platform accepts, an identifier of zero, or bytes stored past the length promised all refuse
+/// the record rather than repairing it, because a repaired queue is a queue that resumes a
+/// download it never had.
+pub fn QueueRecord.decode(lines: Vec<str>) -> Option<QueueRecord> {
+    let id: Option<u64> = .None
+    let url: Option<str> = .None
+    let directory: Option<str> = .None
+    let filename: Option<str> = .None
+    let state: Option<QueueState> = .None
+    let expected: Option<u64> = .None
+    let expected_seen: bool = false
+    let written: Option<u64> = .None
+    let order: Option<u64> = .None
+    let created_ms: Option<u64> = .None
+    let completed_ms: Option<u64> = .None
+    let completed_seen: bool = false
+    let error: Option<str> = .None
+    let error_seen: bool = false
+    for i in 0..lines.len() {
+        let line: str = lines[i].clone()
+        let at: u64 = index_of_equals(line)
+        if at >= line.len {
+            return .None
+        }
+        if at == 0u64 {
+            return .None
+        }
+        let key: str = line[0u64..at].clone()
+        let value: str = line[at + 1u64..line.len].clone()
+        if key == "id" {
+            if id is .Some {
+                return .None
+            }
+            match parse_number(value) {
+                .None => return .None,
+                .Some(found) => id = .Some(found),
+            }
+        } else if key == "url" {
+            if url is .Some {
+                return .None
+            }
+            url = .Some(value)
+        } else if key == "directory" {
+            if directory is .Some {
+                return .None
+            }
+            directory = .Some(value)
+        } else if key == "filename" {
+            if filename is .Some {
+                return .None
+            }
+            filename = .Some(value)
+        } else if key == "status" {
+            if state is .Some {
+                return .None
+            }
+            match QueueState.of(value) {
+                .None => return .None,
+                .Some(found) => state = .Some(found),
+            }
+        } else if key == "expected" {
+            if expected_seen {
+                return .None
+            }
+            expected_seen = true
+            if value.len > 0u64 {
+                match parse_number(value) {
+                    .None => return .None,
+                    .Some(found) => expected = .Some(found),
+                }
+            }
+        } else if key == "written" {
+            if written is .Some {
+                return .None
+            }
+            match parse_number(value) {
+                .None => return .None,
+                .Some(found) => written = .Some(found),
+            }
+        } else if key == "order" {
+            if order is .Some {
+                return .None
+            }
+            match parse_number(value) {
+                .None => return .None,
+                .Some(found) => order = .Some(found),
+            }
+        } else if key == "created_ms" {
+            if created_ms is .Some {
+                return .None
+            }
+            match parse_number(value) {
+                .None => return .None,
+                .Some(found) => created_ms = .Some(found),
+            }
+        } else if key == "completed_ms" {
+            if completed_seen {
+                return .None
+            }
+            completed_seen = true
+            if value.len > 0u64 {
+                match parse_number(value) {
+                    .None => return .None,
+                    .Some(found) => completed_ms = .Some(found),
+                }
+            }
+        } else if key == "error" {
+            if error_seen {
+                return .None
+            }
+            error_seen = true
+            if value.len > 0u64 {
+                error = .Some(value)
+            }
+        } else {
+            return .None
+        }
+    }
+    let found_id: u64 = match id {
+        .None => return .None,
+        .Some(found) => found,
+    }
+    if found_id == 0u64 {
+        return .None
+    }
+    let found_url: str = match url {
+        .None => return .None,
+        .Some(found) => found,
+    }
+    if found_url.len == 0u64 {
+        return .None
+    }
+    let found_directory: str = match directory {
+        .None => return .None,
+        .Some(found) => found,
+    }
+    if found_directory.len == 0u64 {
+        return .None
+    }
+    let found_filename: str = match filename {
+        .None => return .None,
+        .Some(found) => found,
+    }
+    if !bloodflow.core.is_safe_filename(found_filename) {
+        return .None
+    }
+    let found_state: QueueState = match state {
+        .None => return .None,
+        .Some(found) => found,
+    }
+    let found_written: u64 = match written {
+        .None => return .None,
+        .Some(found) => found,
+    }
+    match expected {
+        .Some(total) => {
+            if found_written > total {
+                return .None
+            }
+        },
+        .None => {},
+    }
+    let found_order: u64 = match order {
+        .None => return .None,
+        .Some(found) => found,
+    }
+    let found_created: u64 = match created_ms {
+        .None => return .None,
+        .Some(found) => found,
+    }
+    .Some(QueueRecord {
+        id: found_id,
+        url: found_url,
+        directory: found_directory,
+        filename: found_filename,
+        state: found_state,
+        expected: expected,
+        written: found_written,
+        order: found_order,
+        created_ms: found_created,
+        completed_ms: completed_ms,
+        error: error,
+    })
+}
+
+/// Where the first `=` sits in `line`, or the line's length when it has none.
+priv fn index_of_equals(line: str) -> u64 {
+    let i: u64 = 0u64
+    while i < line.len {
+        if line.byte(i) == 61u8 {
+            return i
+        }
+        i = i + 1u64
+    }
+    line.len
+}
+
+/// `text` as a number, or `None` when it is not one.
+priv fn parse_number(text: str) -> Option<u64> {
+    if text.len == 0u64 {
+        return .None
+    }
+    let parsed: std.Result<u64, str> = try {
+        let value: u64 = std.num.parse_u64(text)?
+        std.Result.Ok { value: value }
+    } catch {
+        std.Malformed { .. } => std.Result.Err { error: "malformed" },
+        std.Overflow { .. } => std.Result.Err { error: "overflow" },
+    }
+    match parsed {
+        .Ok { value } => .Some(value),
+        .Err { .. } => .None,
+    }
+}
+
+/// The records as the text a queue file holds: the banner, then one blank-line-separated record
+/// each, in order.
+pub fn QueueFile.encode(records: Vec<QueueRecord>) -> str {
+    let out: str = std.text.with_capacity(64u64)
+    out.push(QUEUE_BANNER)
+    out.push("\n")
+    for i in 0..records.len() {
+        if i > 0u64 {
+            out.push("\n")
+        }
+        out.push(QueueRecord.encode(records[i]))
+    }
+    out
+}
+
+/// The records `text` holds, refusing what it cannot trust.
+///
+/// A wrong banner refuses the whole file, counting one refusal: nothing in it can be trusted,
+/// not even the records that look right. A blank-line-separated block that does not decode, or
+/// an identifier seen before, refuses that record and counts one refusal each. Blank lines at
+/// the edges are spacing, not records.
+pub fn QueueFile.decode(text: str) -> Decoded {
+    let lines: Vec<str> = split_lines(text)
+    if lines.len() == 0u64 {
+        return Decoded { records: Vec.new(), refused: 1u64 }
+    }
+    if lines[0] != QUEUE_BANNER {
+        return Decoded { records: Vec.new(), refused: 1u64 }
+    }
+    let records: Vec<QueueRecord> = Vec.new()
+    let refused: u64 = 0u64
+    let seen: Vec<u64> = Vec.new()
+    let block: Vec<str> = Vec.new()
+    let i: u64 = 1u64
+    while i <= lines.len() {
+        let at_end: bool = i == lines.len()
+        if at_end || lines[i].len == 0u64 {
+            if !block.is_empty() {
+                match QueueRecord.decode(block) {
+                    .None => refused = refused + 1u64,
+                    .Some(record) => {
+                        if has_id(seen, record.id) {
+                            refused = refused + 1u64
+                        } else {
+                            seen.push(record.id)
+                            records.push(record)
+                        }
+                    },
+                }
+                block = Vec.new()
+            }
+        } else {
+            block.push(lines[i].clone())
+        }
+        i = i + 1u64
+    }
+    Decoded { records: records, refused: refused }
+}
+
+/// Whether `seen` already holds `id`.
+priv fn has_id(seen: Vec<u64>, id: u64) -> bool {
+    for i in 0..seen.len() {
+        if seen[i] == id {
+            return true
+        }
+    }
+    false
+}
+
+/// The lines of `text`, split on line feeds, without the feeds.
+priv fn split_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= text.len {
+        let at_end: bool = i == text.len
+        if at_end || text.byte(i) == 10u8 {
+            let length: u64 = if at_end { 0u64 } else { i - start }
+            if i > start {
+                out.push(text[start..start + length].clone())
+            } else if !at_end {
+                out.push("")
+            }
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    out
+}

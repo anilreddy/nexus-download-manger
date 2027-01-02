@@ -1,0 +1,150 @@
+/// The chunked finish contract: what a streaming download reports per window, what it asks
+/// after each one, and the rate it measures from real bytes over real elapsed time.
+///
+/// This file is pure: no socket, no file, no clock. The clock lives in the chunked finishers
+/// themselves (`finish_chunked`, `finish_resume_chunked`), which read a `std.time.Timer` and hand
+/// its elapsed nanoseconds to [[sample_rate]]; the arithmetic here is testable without one.
+///
+/// A rate is never invented: `0` elapsed nanoseconds means `0` bytes per second, an unknown total
+/// means no estimate, and a rate of `0` means no estimate either. An estimate that would overflow
+/// saturates instead of wrapping, so a huge file near the end of a fast transfer reports the
+/// largest honest number rather than a small dishonest one.
+namespace bloodflow.download;
+
+/// What the chunked finisher reports after each stored window, and what it asks next.
+///
+/// `received` counts body bytes the wire delivered; `written` counts bytes the storage accepted —
+/// the two differ while a chunk is in flight and agree at every report, because a report is only
+/// made after the chunk is stored. `expected` is the length the response promised, when it
+/// promised one. `chunks` counts the windows stored so far, starting at one for the first report.
+@derive(std.Eq, Copy, Show)
+pub struct ChunkProgress {
+    /// Body bytes delivered by the wire so far.
+    pub received: u64,
+    /// Bytes the storage accepted so far.
+    pub written: u64,
+    /// The length the response promised, when it promised one.
+    pub expected: Option<u64>,
+    /// Windows stored so far.
+    pub chunks: u64,
+    /// Nanoseconds since the finisher started, read from its timer.
+    pub elapsed_ns: u64,
+    /// Bytes per second over `elapsed_ns`: `0` while no time has passed.
+    pub rate_bps: u64,
+    /// Milliseconds until the promised length is reached, when it can be estimated.
+    pub eta_ms: Option<u64>,
+}
+
+/// The report for one window: the rate and the estimate [[sample_rate]] measured for it.
+pub fn ChunkProgress.of(
+    received: u64,
+    written: u64,
+    expected: Option<u64>,
+    chunks: u64,
+    elapsed_ns: u64,
+) -> ChunkProgress {
+    let sample: RateSample = sample_rate(written, elapsed_ns, expected)
+    ChunkProgress {
+        received: received,
+        written: written,
+        expected: expected,
+        chunks: chunks,
+        elapsed_ns: elapsed_ns,
+        rate_bps: sample.rate_bps,
+        eta_ms: sample.eta_ms,
+    }
+}
+
+/// Whether the transfer has delivered everything the response promised.
+pub fn ChunkProgress.is_complete(p: ChunkProgress) -> bool {
+    match p.expected {
+        .None => false,
+        .Some(total) => p.written >= total,
+    }
+}
+
+/// What the chunked finisher asks the caller after each stored window.
+///
+/// The decision is the caller's, not the download's: the finisher stops the transfer and reports
+/// the outcome the decision names, and it never second-guesses a stop by finishing the body
+/// anyway. A stop is checked after every window and once before the first read, so a transfer
+/// that is already cancelled when it starts never reads a byte.
+@derive(std.Eq, Copy, Show)
+pub enum PumpDecision {
+    /// Keep reading.
+    Continue,
+    /// Stop now and report the transfer cancelled: no partial is kept by the fresh path, and the
+    /// resumable path keeps its partial and its record for the engine to delete or resume.
+    Cancel,
+    /// Stop now and report the transfer paused: the resumable path keeps its partial and its
+    /// record so the next attempt continues where this one stopped.
+    Pause,
+}
+
+/// Stable snake_case text for diagnostics.
+pub fn PumpDecision.as_str(d: PumpDecision) -> str {
+    match d {
+        .Continue => "continue",
+        .Cancel => "cancel",
+        .Pause => "pause",
+    }
+}
+
+/// Whether the transfer keeps going.
+pub fn PumpDecision.continues(d: PumpDecision) -> bool {
+    d is .Continue
+}
+
+/// The rate and the estimate for `written` bytes over `elapsed_ns`, against `expected`.
+///
+/// The rate is `written * 1_000_000_000 / elapsed_ns`, saturating instead of wrapping when the
+/// multiplication would overflow. The estimate is `(expected - written) * 1000 / rate` in
+/// milliseconds, and it is absent whenever it cannot be estimated: no promised length, nothing
+/// left to wait for, or a rate of zero.
+@derive(std.Eq, Copy, Show)
+pub struct RateSample {
+    /// Nanoseconds the measurement covers.
+    pub elapsed_ns: u64,
+    /// Bytes per second over that time.
+    pub rate_bps: u64,
+    /// Milliseconds until the promised length is reached, when it can be estimated.
+    pub eta_ms: Option<u64>,
+}
+
+/// Measures `written` bytes over `elapsed_ns` against the promised `expected` length.
+pub fn sample_rate(written: u64, elapsed_ns: u64, expected: Option<u64>) -> RateSample {
+    let rate: u64 = if elapsed_ns == 0u64 || written == 0u64 {
+        0u64
+    } else {
+        mul_div_sat(written, 1_000_000_000u64, elapsed_ns)
+    }
+    let eta: Option<u64> = match expected {
+        .None => .None,
+        .Some(total) => {
+            if total <= written || rate == 0u64 {
+                .None
+            } else {
+                .Some(mul_div_sat(total - written, 1000u64, rate))
+            }
+        }
+    }
+    RateSample { elapsed_ns: elapsed_ns, rate_bps: rate, eta_ms: eta }
+}
+
+/// `a * b / d`, saturating at the largest quotient instead of wrapping, and `0` for a zero divisor.
+///
+/// The saturation keeps a huge file on a fast transfer honest: the product of a near-`u64::MAX`
+/// byte count and a billion nanoseconds per second does not fit, and the answer is the largest
+/// rate the division can state rather than a wrapped remainder.
+fn mul_div_sat(a: u64, b: u64, d: u64) -> u64 {
+    if d == 0u64 {
+        return 0u64
+    }
+    if a > U64_MAX / b {
+        return U64_MAX / d
+    }
+    a * b / d
+}
+
+/// The largest `u64`, as a constant an overflow check can divide by.
+const U64_MAX: u64 = 18446744073709551615u64
