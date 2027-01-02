@@ -58,6 +58,7 @@ pub const MIN_CONCURRENT: u64 = 1u64;
 pub const MAX_CONCURRENT: u64 = 5u64;
 
 /// Every preference the application holds.
+@derive(std.Eq, Show)
 pub struct Settings {
     /// Where downloads are stored when a request does not say.
     pub directory: str,
@@ -83,6 +84,78 @@ pub fn Settings.defaults(directory: str) -> Settings {
         notifications: true,
         conflict: Conflict.Refuse,
         shutdown: ShutdownPolicy.KeepPartials,
+    }
+}
+
+/// The path the settings file lives at, under `home`: `$HOME/.config/bloodflow/settings`.
+///
+/// Empty when there is no home to put it under, which is the caller's signal to run on defaults
+/// and never write: a settings file with nowhere to live is not written into the download
+/// directory, where a person would trip over it.
+pub fn Settings.path(home: str) -> str {
+    if home.len == 0u64 {
+        return ""
+    }
+    let config: str = std.path.join(home, ".config")
+    let app: str = std.path.join(config, "bloodflow")
+    std.path.join(app, "settings")
+}
+
+/// The download directory a first launch uses: the configured one when one was configured, the
+/// `Downloads` folder under `home` otherwise, and empty when neither names a folder — which is
+/// what refuses new downloads until a folder is chosen, rather than a guessed one.
+pub fn Settings.default_directory(home: str, configured: str) -> str {
+    if configured.len > 0u64 {
+        return configured.clone()
+    }
+    if home.len == 0u64 {
+        return ""
+    }
+    std.path.join(home, "Downloads")
+}
+
+/// `value` inside the concurrency the application accepts: below the floor it is the floor,
+/// above the ceiling it is the ceiling. The configuration's `max_concurrent_downloads` arrives
+/// here rather than being trusted as written, because a setting a person chose in one file must
+/// not be able to exceed the limit this one enforces.
+pub fn Settings.clamp_concurrent(value: u64) -> u64 {
+    if value < MIN_CONCURRENT {
+        return MIN_CONCURRENT
+    }
+    if value > MAX_CONCURRENT {
+        return MAX_CONCURRENT
+    }
+    value
+}
+
+/// The settings stored at `path`, or `fallback` when there is nothing stored to read.
+///
+/// A missing file is defaults, not an error: a first launch has no file yet. A file that cannot
+/// be read is defaults too, for the same reason [[Settings.parse]] is lenient about what it
+/// finds inside one — start-up must not fail on preferences, and the values it does understand
+/// are validated on their own. The caller that needs to know whether a file existed asks
+/// [[Settings.load]] instead.
+pub fn Settings.load_if_present(path: str, fallback: Settings) -> Settings needs { std.sys.Fs } {
+    let present: std.Result<bool, bloodflow.disk.DiskError> = try {
+        std.Result.Ok { value: bloodflow.disk.exists(path)? }
+    } catch {
+        err => std.Result.Err { error: err },
+    }
+    let found: bool = match present {
+        .Ok { value } => value,
+        .Err { .. } => return fallback.clone(),
+    }
+    if !found {
+        return fallback.clone()
+    }
+    let loaded: std.Result<Settings, bloodflow.disk.DiskError> = try {
+        std.Result.Ok { value: Settings.load(path, fallback)? }
+    } catch {
+        err => std.Result.Err { error: err },
+    }
+    match loaded {
+        .Ok { value } => value,
+        .Err { .. } => fallback.clone(),
     }
 }
 
@@ -318,12 +391,50 @@ pub fn staging_of(path: str) -> str {
     out
 }
 
+/// The directory holding `path`: the text before its last separator, or "" when it names no
+/// directory. A separator in first place (`/queue`) names the root, which always exists, so
+/// that is "" too.
+priv fn parent_of(path: str) -> str {
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let bytes: [u8] = path
+    let cut: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bytes.len {
+        if std.path.is_sep_in(flavor, bytes[i]) || bytes[i] == 47u8 || bytes[i] == 92u8 {
+            cut = i
+        }
+        i = i + 1u64
+    }
+    if cut == 0u64 {
+        return ""
+    }
+    let b: std.text.Builder = std.text.Builder.new()
+    b.push_str_range(path, 0u64, cut)
+    b.finish()
+}
+
+/// Creates the directory holding `path`, when it names one, so a first launch on a fresh
+/// machine can stage beside the file it is about to publish. A path with no directory needs
+/// nothing; a directory that already exists is left alone by the creation itself.
+priv fn ensure_parent(path: str) -> () needs { std.sys.Fs } fails { bloodflow.disk.DiskError } {
+    let dir: str = parent_of(path)
+    if dir.len == 0u64 {
+        return ()
+    }
+    try {
+        std.sys.Fs.make_dir_all(dir.clone())?
+    } catch {
+        err => fail bloodflow.disk.DiskError.from_io(.Create, dir.clone(), err),
+    }
+}
+
 /// Writes `s` to `path`, staging beside it and publishing by rename.
 ///
 /// A settings file that was half written is worse than one that was never written: the application
 /// would start with a directory of "" and no way to know it was not the person's choice.
 pub fn Settings.save(s: Settings, path: str)
     -> () needs { std.sys.Fs } fails { bloodflow.disk.DiskError } {
+    ensure_parent(path)?
     let part: str = staging_of(path.clone())
     bloodflow.disk.remove_quiet(part.clone())
     bloodflow.disk.create_empty(part.clone())?

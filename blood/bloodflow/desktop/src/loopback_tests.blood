@@ -7,12 +7,20 @@
 ///
 /// What this proves: the queue validates with the engine's own parser, refuses what the engine would
 /// refuse, starts what the engine can dial, records the engine's accounting — stored bytes, promised
-/// bytes, chunk count — and leaves either a complete file or nothing at all. What it cannot prove,
-/// because the engine has no such seam: a transfer cancelled while its body is on the wire, and progress
-/// reported while a body is still arriving. `finish` is one blocking call with no hook, so the only
-/// intermediate accounting reachable from outside is the accounting a *failed* transfer carries out of
-/// it. Both gaps are named in `docs/phase2-loopback-verification.md` rather than implied away here.
+/// bytes, chunk count — and leaves either a complete file or nothing at all. The chunked finish is
+/// the seam the engine now has, so the pump tests also prove what this file used to call
+/// unprovable: a transfer cancelled while its body is on the wire, a pause that checkpoints the
+/// partial, and progress reported while a body is still arriving — each against a server in a fork
+/// that answers in two halves with a pause between them. What no test here proves is a click
+/// landing mid-transfer in the live window: the shell still drives the pump from its event loop,
+/// and a run blocks that loop until the transfer answers.
 namespace bloodflow.desktop;
+
+/// The creation stamp every loopback entry carries, and the completion stamp its finish
+/// carries: fixed times, so the queue's timestamps are asserted rather than read from a clock
+/// the test does not control.
+priv const LB_CREATED_MS: u64 = 1767360000000u64;
+priv const LB_DONE_MS: u64 = 1767360001000u64;
 
 /// A directory this test owns: `<host temp>/<name>`, empty, removed when the test ends.
 priv fn lb_room(name: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
@@ -177,13 +185,13 @@ priv fn lb_start(c: Controller, id: u64) -> Started needs { std.sys.Dns, std.sys
 /// one it is reporting. The pattern binding is rebind to a `let` first: a value bound by a match arm is
 /// consumed whole or not at all, and this one is handed to `complete` field by field.
 priv fn lb_refuses(c: Controller, id: u64) -> bool
-    needs { std.sys.Dns, std.sys.Net, bloodflow.storage.StorageSink } {
+    needs { std.sys.Dns, std.sys.Fs, std.sys.Net, bloodflow.storage.StorageSink } {
     match Controller.start(c, id) {
         .None => true,
         .Some(s) => {
             let unexpected: Started = s
             let finished: Finished =
-                Controller.complete(unexpected.controller, id, unexpected.begun)
+                Controller.complete(unexpected.controller, id, unexpected.begun, LB_DONE_MS)
             assert !finished.result.is_completed()
             false
         }
@@ -306,7 +314,7 @@ test "a queued download is started, answered and completed as a real file" {
         let url: str = lb_url(port, "/payload.bin")
 
         let opened: Controller = Controller.open(Settings.defaults(room.clone()))
-        let .Queued { id, controller: q } = Controller.add(opened, url.clone()) else {
+        let .Queued { id, controller: q } = Controller.add(opened, url.clone(), LB_CREATED_MS) else {
             assert false
         }
         assert q.entries.len() == 1u64
@@ -317,6 +325,8 @@ test "a queued download is started, answered and completed as a real file" {
         assert q.entries[0].written == 0u64
         assert q.entries[0].expected == .None
         assert q.entries[0].error == .None
+        assert q.entries[0].created_ms == LB_CREATED_MS
+        assert q.entries[0].completed_ms is .None
         assert Controller.queue_position(q, id) == .Some(1u64)
         assert Controller.has_capacity(q)
         assert Controller.next_ready(q) == .Some(id)
@@ -331,7 +341,7 @@ test "a queued download is started, answered and completed as a real file" {
         let served: bool = lb_served(listener, lb_body_response(payload.clone()))
         assert served
 
-        let done: Finished = Controller.complete(running, id, s.begun)
+        let done: Finished = Controller.complete(running, id, s.begun, LB_DONE_MS)
         assert done.result.outcome is .Completed
         assert done.result.code == "completed"
         assert done.result.progress.written == payload.len
@@ -342,6 +352,8 @@ test "a queued download is started, answered and completed as a real file" {
         assert done.controller.entries[0].status is .Completed
         assert done.controller.entries[0].written == payload.len
         assert done.controller.entries[0].error is .None
+        assert done.controller.entries[0].created_ms == LB_CREATED_MS
+        assert done.controller.entries[0].completed_ms == .Some(LB_DONE_MS)
         assert Controller.counts(done.controller.clone()).completed == 1u64
         assert Controller.running(done.controller) == 0u64
 
@@ -361,7 +373,7 @@ test "a response that states no length completes with no percentage to show" {
         let (listener, port) = lb_listen()?
         let opened: Controller = Controller.open(Settings.defaults(room.clone()))
         let .Queued { id, controller: q } =
-            Controller.add(opened, lb_url(port, "/stream.bin")) else {
+            Controller.add(opened, lb_url(port, "/stream.bin"), LB_CREATED_MS) else {
             assert false
         }
 
@@ -371,7 +383,7 @@ test "a response that states no length completes with no percentage to show" {
         response.push(payload.clone())
         assert lb_served(listener, response)
 
-        let done: Finished = Controller.complete(s.controller.clone(), id, s.begun)
+        let done: Finished = Controller.complete(s.controller.clone(), id, s.begun, LB_DONE_MS)
         assert done.result.outcome is .Completed
         assert done.result.progress.expected == .None
         assert done.result.progress.written == payload.len
@@ -396,7 +408,7 @@ test "a body that stops short fails the row, keeps its count and publishes nothi
         let (listener, port) = lb_listen()?
         let opened: Controller = Controller.open(Settings.defaults(room.clone()))
         let .Queued { id, controller: q } =
-            Controller.add(opened, lb_url(port, "/short.bin")) else {
+            Controller.add(opened, lb_url(port, "/short.bin"), LB_CREATED_MS) else {
             assert false
         }
 
@@ -408,7 +420,7 @@ test "a body that stops short fails the row, keeps its count and publishes nothi
         sent.push(promised.clone())
         assert lb_served(listener, sent)
 
-        let done: Finished = Controller.complete(s.controller.clone(), id, s.begun)
+        let done: Finished = Controller.complete(s.controller.clone(), id, s.begun, LB_DONE_MS)
         assert !done.result.is_completed()
         assert done.result.error is .Some
         assert done.result.progress.written == promised.len
@@ -435,14 +447,14 @@ test "a 404 is recorded in the engine's own words and leaves the disk untouched"
         let (listener, port) = lb_listen()?
         let opened: Controller = Controller.open(Settings.defaults(room.clone()))
         let .Queued { id, controller: q } =
-            Controller.add(opened, lb_url(port, "/missing.bin")) else {
+            Controller.add(opened, lb_url(port, "/missing.bin"), LB_CREATED_MS) else {
             assert false
         }
 
         let s: Started = lb_start(q, id)
         assert lb_served(listener, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
 
-        let done: Finished = Controller.complete(s.controller.clone(), id, s.begun)
+        let done: Finished = Controller.complete(s.controller.clone(), id, s.begun, LB_DONE_MS)
         assert done.result.outcome is .StatusRejected
         assert done.result.code == "status_rejected"
         assert done.result.progress.written == 0u64
@@ -465,7 +477,7 @@ test "the queue refuses to start a paused download and starts it again after res
         let room: str = "/tmp/bloodflow-loopback-paused"
         let opened: Controller = Controller.open(Settings.defaults(room))
         let .Queued { id, controller: q } =
-            Controller.add(opened, "http://127.0.0.1:9/hold.bin") else { assert false }
+            Controller.add(opened, "http://127.0.0.1:9/hold.bin", LB_CREATED_MS) else { assert false }
         assert q.entries[0].status is .Queued
         let paused: Controller = Controller.pause(q, id)
         assert paused.entries[0].status is .Paused
@@ -507,11 +519,11 @@ test "one slot runs one transfer, and the slot is taken from the entries themsel
             shutdown: ShutdownPolicy.KeepPartials,
         }
         let .Queued { id: first, controller: one } =
-            Controller.add(Controller.open(single), lb_url(port, "/first.bin")) else {
+            Controller.add(Controller.open(single), lb_url(port, "/first.bin"), LB_CREATED_MS) else {
             assert false
         }
         let .Queued { id: second, controller: two } =
-            Controller.add(one, lb_url(port, "/second.bin")) else {
+            Controller.add(one, lb_url(port, "/second.bin"), LB_CREATED_MS) else {
             assert false
         }
         assert two.entries.len() == 2u64
@@ -527,7 +539,7 @@ test "one slot runs one transfer, and the slot is taken from the entries themsel
         assert lb_refuses(full.clone(), second)
 
         assert lb_served(listener, lb_body_response(payload.clone()))
-        let done: Finished = Controller.complete(full, first, s.begun)
+        let done: Finished = Controller.complete(full, first, s.begun, LB_DONE_MS)
         assert done.result.outcome is .Completed
         assert Controller.has_capacity(done.controller.clone())
         assert Controller.next_ready(done.controller.clone()) == .Some(second)
@@ -546,20 +558,22 @@ test "stopping a running transfer is the queue's intent; the engine's answer sti
         let (listener, port) = lb_listen()?
         let .Queued { id, controller: q } =
             Controller.add(Controller.open(Settings.defaults(room.clone())),
-                lb_url(port, "/stop.bin")) else { assert false }
+                lb_url(port, "/stop.bin"), LB_CREATED_MS) else { assert false }
 
         let s: Started = lb_start(q, id)
         assert lb_served(listener, lb_body_response(payload.clone()))
 
-        // `stop_all` marks what it knew was running and counts it. It cannot interrupt `finish`: the
-        // engine's body loop is one blocking call with no cancel hook, so what a person sees here is a
-        // statement of intent, and the answer that arrives afterwards is still the engine's own.
+        // `stop_all` marks what it knew was running and counts it. It cannot interrupt `finish`:
+        // the plain finish is one blocking call with no cancel hook, so what a person sees here is
+        // a statement of intent, and the answer that arrives afterwards is still the engine's own.
+        // Interrupting a transfer mid-body is the chunked finish's work, through the live handle
+        // the pump holds — see the pump cancel tests below, not this one.
         let stopped: ShutDown = Controller.stop_all(s.controller.clone())
         assert stopped.stopped == 1u64
         assert stopped.controller.entries[0].status is .Paused
         assert Controller.running(stopped.controller.clone()) == 0u64
 
-        let done: Finished = Controller.complete(stopped.controller, id, s.begun)
+        let done: Finished = Controller.complete(stopped.controller, id, s.begun, LB_DONE_MS)
         assert done.result.outcome is .Completed
         assert done.controller.entries[0].status is .Completed
         assert lb_holds(room, "stop.bin", payload)?
@@ -578,7 +592,7 @@ test "a dropped transfer keeps its staging file and resumes at the byte it stopp
         let (listener, port) = lb_listen()?
         let .Queued { id, controller: q } =
             Controller.add(Controller.open(Settings.defaults(room.clone())),
-                lb_url(port, "/payload.bin")) else { assert false }
+                lb_url(port, "/payload.bin"), LB_CREATED_MS) else { assert false }
 
         // First leg: the server promises the whole file and delivers a tenth of it, then closes.
         let first_leg: Resumed = lb_start_resumed(q, id)
@@ -587,7 +601,7 @@ test "a dropped transfer keeps its staging file and resumes at the byte it stopp
         assert lb_served_keep(listener, cut)
 
         let first: Finished =
-            Controller.complete_resumed(first_leg.controller, id, first_leg.begun)
+            Controller.complete_resumed(first_leg.controller, id, first_leg.begun, LB_DONE_MS)
         assert !first.result.is_completed()
         assert first.controller.entries[0].status is .Failed
         assert first.controller.entries[0].written == 89u64
@@ -614,7 +628,7 @@ test "a dropped transfer keeps its staging file and resumes at the byte it stopp
         std.sys.Net.close_quiet(move listener)
 
         let done: Finished =
-            Controller.complete_resumed(second_leg.controller, id, second_leg.begun)
+            Controller.complete_resumed(second_leg.controller, id, second_leg.begun, LB_DONE_MS)
         assert done.result.outcome is .Completed
         assert done.result.resumed_from == 89u64
         assert done.controller.entries[0].status is .Completed
@@ -637,12 +651,12 @@ test "a server error fails the row, and the next attempt finishes it" {
         let (listener, port) = lb_listen()?
         let .Queued { id, controller: q } =
             Controller.add(Controller.open(Settings.defaults(room.clone())),
-                lb_url(port, "/flaky.bin")) else { assert false }
+                lb_url(port, "/flaky.bin"), LB_CREATED_MS) else { assert false }
 
         let s: Started = lb_start(q, id)
         let refused: str = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n"
         assert lb_served_keep(listener, refused)
-        let failed: Finished = Controller.complete(s.controller, id, s.begun)
+        let failed: Finished = Controller.complete(s.controller, id, s.begun, LB_DONE_MS)
         assert failed.result.outcome is .StatusRejected
         assert failed.controller.entries[0].status is .Failed
         assert failed.controller.entries[0].written == 0u64
@@ -655,7 +669,7 @@ test "a server error fails the row, and the next attempt finishes it" {
         let s2: Started = lb_start(again, id)
         assert lb_served_keep(listener, lb_body_response(payload.clone()))
         std.sys.Net.close_quiet(move listener)
-        let done: Finished = Controller.complete(s2.controller, id, s2.begun)
+        let done: Finished = Controller.complete(s2.controller, id, s2.begun, LB_DONE_MS)
         assert done.result.outcome is .Completed
         assert done.controller.entries[0].status is .Completed
         assert lb_holds(room, "flaky.bin", payload)?
@@ -672,13 +686,13 @@ test "a server that answers nothing fails the row and leaves the disk clean" {
         let (listener, port) = lb_listen()?
         let .Queued { id, controller: q } =
             Controller.add(Controller.open(Settings.defaults(room.clone())),
-                lb_url(port, "/silent.bin")) else { assert false }
+                lb_url(port, "/silent.bin"), LB_CREATED_MS) else { assert false }
 
         let s: Started = lb_start(q, id)
         assert lb_served_nothing(listener)
         std.sys.Net.close_quiet(move listener)
 
-        let done: Finished = Controller.complete(s.controller, id, s.begun)
+        let done: Finished = Controller.complete(s.controller, id, s.begun, LB_DONE_MS)
         assert !done.result.is_completed()
         assert done.result.progress.written == 0u64
         assert done.controller.entries[0].status is .Failed
@@ -708,14 +722,14 @@ test "cancelling keeps the staged bytes when the policy keeps them" {
         let (listener, port) = lb_listen()?
         let .Queued { id, controller: q } =
             Controller.add(Controller.open(Settings.defaults(room.clone())),
-                lb_url(port, "/cancel.bin")) else { assert false }
+                lb_url(port, "/cancel.bin"), LB_CREATED_MS) else { assert false }
 
         let leg: Resumed = lb_start_resumed(q, id)
         let head: str = payload[0u64..89u64].clone()
         let cut: str = lb_cut_response(head, payload.len, "\"v1\"")
         assert lb_served_keep(listener, cut)
         std.sys.Net.close_quiet(move listener)
-        let failed: Finished = Controller.complete_resumed(leg.controller, id, leg.begun)
+        let failed: Finished = Controller.complete_resumed(leg.controller, id, leg.begun, LB_DONE_MS)
         assert lb_exists(room.clone(), "cancel.bin.bloodflow-part")
 
         let stopped: Cancelled =
@@ -739,14 +753,14 @@ test "cancelling discards the staged bytes and the record when the policy says s
         let (listener, port) = lb_listen()?
         let .Queued { id, controller: q } =
             Controller.add(Controller.open(Settings.defaults(room.clone())),
-                lb_url(port, "/drop.bin")) else { assert false }
+                lb_url(port, "/drop.bin"), LB_CREATED_MS) else { assert false }
 
         let leg: Resumed = lb_start_resumed(q, id)
         let head: str = payload[0u64..89u64].clone()
         let cut: str = lb_cut_response(head, payload.len, "\"v1\"")
         assert lb_served_keep(listener, cut)
         std.sys.Net.close_quiet(move listener)
-        let failed: Finished = Controller.complete_resumed(leg.controller, id, leg.begun)
+        let failed: Finished = Controller.complete_resumed(leg.controller, id, leg.begun, LB_DONE_MS)
         assert lb_exists(room.clone(), "drop.bin.bloodflow-part")
 
         let stopped: Cancelled =
@@ -770,7 +784,7 @@ test "a cancelled row is not brought back by the answer that arrives afterwards"
         let (listener, port) = lb_listen()?
         let .Queued { id, controller: q } =
             Controller.add(Controller.open(Settings.defaults(room.clone())),
-                lb_url(port, "/late.bin")) else { assert false }
+                lb_url(port, "/late.bin"), LB_CREATED_MS) else { assert false }
 
         let s: Started = lb_start(q, id)
         assert lb_served_keep(listener, lb_body_response(payload.clone()))
@@ -781,10 +795,626 @@ test "a cancelled row is not brought back by the answer that arrives afterwards"
         let stopped: Cancelled =
             Controller.cancel(s.controller, id, ShutdownPolicy.DiscardPartials)
         assert stopped.controller.entries.len() == 0u64
-        let done: Finished = Controller.complete(stopped.controller, id, s.begun)
+        let done: Finished = Controller.complete(stopped.controller, id, s.begun, LB_DONE_MS)
         assert done.result.outcome is .Completed
         assert done.controller.entries.len() == 0u64
         assert Controller.counts(done.controller.clone()).completed == 0u64
         assert Controller.running(done.controller) == 0u64
+    }
+}
+
+/// The next download the pump starts, or a failed assertion.
+priv fn lb_pump_next(c: Controller) -> PumpStarted needs { std.sys.Dns, std.sys.Fs, std.sys.Net } {
+    match Pump.begin_next(c) {
+        .None => assert false,
+        .Some(next) => next,
+    }
+}
+
+/// Finishes a pumped exchange the test started, at the loopback completion stamp, under `live`.
+priv fn lb_pump_finish(move started: PumpStarted, live: PumpLive) -> PumpFinished
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, bloodflow.storage.StorageSink } {
+    Pump.finish(started.controller, started.id, started.begun, LB_DONE_MS, live)
+}
+
+/// A live handle the test owns, released when the pump will not run again.
+priv fn lb_live() -> PumpLive {
+    PumpLive.new()
+}
+
+test "the pump drives queued downloads through start and complete, in queue order" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Live,
+        std.sys.Clock.Live, bloodflow.storage.StorageSink.File,
+    } {
+        let live: PumpLive = lb_live()
+        defer { PumpLive.release(move live) }
+        let room: str = lb_room("bloodflow-pump-order")?
+        defer { let _ = (try std.sys.Fs.remove_tree(room.clone())).ok() }
+        let payload: str = lb_payload()
+        let (listener, port) = lb_listen()?
+        let opened: Controller = Controller.open(Settings.defaults(room.clone()))
+        let .Queued { id: first, controller: one } =
+            Controller.add(opened, lb_url(port, "/first.bin"), LB_CREATED_MS) else {
+            assert false
+        }
+        let .Queued { id: second, controller: two } =
+            Controller.add(one, lb_url(port, "/second.bin"), LB_CREATED_MS) else {
+            assert false
+        }
+
+        let next: PumpStarted = lb_pump_next(two)
+        assert next.id == first
+        assert next.resumed
+        assert next.controller.entries[0].status is .Downloading
+        assert Controller.running(next.controller) == 1u64
+        assert lb_served_keep(listener, lb_body_response(payload.clone()))
+        let done: PumpFinished = lb_pump_finish(next, live)
+        assert done.result.outcome is .Completed
+        assert done.controller.entries[0].status is .Completed
+        assert done.controller.entries[0].written == payload.len
+        assert done.controller.entries[0].completed_ms == .Some(LB_DONE_MS)
+        let first_ok: bool = try {
+            lb_holds(room.clone(), "first.bin", payload)?
+        } catch {
+            std.Malformed { .. } => false,
+            std.sys.IoError { .. } => false,
+        }
+        assert first_ok
+
+        let following: PumpStarted = lb_pump_next(done.controller)
+        assert following.id == second
+        assert following.resumed
+        assert lb_served_keep(listener, lb_body_response(payload.clone()))
+        std.sys.Net.close_quiet(move listener)
+        let last: PumpFinished = lb_pump_finish(following, live)
+        assert last.result.outcome is .Completed
+        assert last.controller.entries[1].status is .Completed
+        assert Controller.counts(last.controller.clone()).completed == 2u64
+        let rest: Controller = last.controller
+        let report: PumpReport = Pump.run(rest, LB_DONE_MS, live)
+        assert report.started == 0u64
+        assert report.completed == 0u64
+        assert report.failed == 0u64
+        assert lb_holds(room, "second.bin", payload)?
+    }
+}
+
+test "the pump run fails fast on refused dials and keeps going after a failure" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Live,
+        std.sys.Clock.Live, bloodflow.storage.StorageSink.File,
+    } {
+        let live: PumpLive = lb_live()
+        defer { PumpLive.release(move live) }
+        let room: str = lb_room("bloodflow-pump-run")?
+        defer { let _ = (try std.sys.Fs.remove_tree(room.clone())).ok() }
+        let opened: Controller = Controller.open(Settings.defaults(room.clone()))
+        let .Queued { id: first, controller: one } =
+            Controller.add(opened, "http://127.0.0.1:9/one.bin", LB_CREATED_MS) else {
+            assert false
+        }
+        let .Queued { id: second, controller: two } =
+            Controller.add(one, "http://127.0.0.1:9/two.bin", LB_CREATED_MS) else {
+            assert false
+        }
+        let report: PumpReport = Pump.run(two, LB_DONE_MS, live)
+        assert report.started == 2u64
+        assert report.completed == 0u64
+        assert report.failed == 2u64
+        assert report.controller.entries[0].id == first
+        assert report.controller.entries[0].status is .Failed
+        assert report.controller.entries[1].id == second
+        assert report.controller.entries[1].status is .Failed
+        assert report.controller.entries[0].error is .Some
+        assert report.controller.entries[1].error is .Some
+        assert Controller.counts(report.controller.clone()).failed == 2u64
+        assert Controller.running(report.controller) == 0u64
+    }
+}
+
+test "the pump run starts nothing when the queue has nothing startable" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Live,
+        std.sys.Clock.Live, bloodflow.storage.StorageSink.File,
+    } {
+        let live: PumpLive = lb_live()
+        defer { PumpLive.release(move live) }
+        let room: str = lb_room("bloodflow-pump-empty")?
+        defer { let _ = (try std.sys.Fs.remove_tree(room.clone())).ok() }
+        let opened: Controller = Controller.open(Settings.defaults(room.clone()))
+        let empty: PumpReport = Pump.run(opened, LB_DONE_MS, live)
+        assert empty.started == 0u64
+        assert empty.completed == 0u64
+        assert empty.failed == 0u64
+        assert empty.controller.entries.len() == 0u64
+
+        let .Queued { id, controller: q } =
+            Controller.add(opened, "http://127.0.0.1:9/held.bin", LB_CREATED_MS) else {
+            assert false
+        }
+        let paused: Controller = Controller.pause(q, id)
+        let held: PumpReport = Pump.run(paused, LB_DONE_MS, live)
+        assert held.started == 0u64
+        assert held.controller.entries[0].status is .Paused
+    }
+}
+
+test "the pump takes the resumed path for every download, fresh or continued" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Live,
+        std.sys.Clock.Live, bloodflow.storage.StorageSink.File,
+    } {
+        let live: PumpLive = lb_live()
+        defer { PumpLive.release(move live) }
+        let room: str = lb_room("bloodflow-pump-resume")?
+        defer { let _ = (try std.sys.Fs.remove_tree(room.clone())).ok() }
+        let payload: str = lb_payload()
+        let tag: str = "\"v1\""
+        let (listener, port) = lb_listen()?
+        let .Queued { id, controller: q } =
+            Controller.add(Controller.open(Settings.defaults(room.clone())),
+                lb_url(port, "/payload.bin"), LB_CREATED_MS) else { assert false }
+
+        // First leg through the resumed pair: the server cuts the body short, and the resumed
+        // finish keeps the partial file and writes its recovery record. The fresh finish
+        // would abort the staging file instead and leave no record — which is why the pump
+        // takes the resumed pair for every attempt, fresh or not.
+        let leg: Resumed = lb_start_resumed(q, id)
+        assert leg.controller.entries[0].status is .Downloading
+        let cut: str = lb_cut_response(payload[0u64..89u64].clone(), payload.len, tag.clone())
+        assert lb_served_keep(listener, cut)
+        let first: Finished =
+            Controller.complete_resumed(leg.controller, id, leg.begun, LB_DONE_MS)
+        assert !first.result.is_completed()
+        assert first.controller.entries[0].status is .Failed
+        assert first.controller.entries[0].written == 89u64
+        assert lb_exists(room.clone(), "payload.bin.bloodflow-part")
+        assert lb_exists(room.clone(), bloodflow.download.record_name("payload.bin"))
+
+        // Second leg: the row goes back in the queue, and the pump continues it, not restarts it.
+        let again: Controller = Controller.resume(first.controller, id)
+        let continued: PumpStarted = lb_pump_next(again)
+        assert continued.id == id
+        assert continued.resumed
+        let finished_at: u64 = payload.len - 1u64
+        let rest: str = lb_partial_response(
+            payload[89u64..payload.len].clone(), 89u64, finished_at, payload.len, tag.clone(),
+        )
+        assert lb_served_keep(listener, rest)
+        std.sys.Net.close_quiet(move listener)
+        let done: PumpFinished = lb_pump_finish(continued, live)
+        assert done.result.outcome is .Completed
+        assert done.result.resumed_from == 89u64
+        assert done.controller.entries[0].status is .Completed
+        assert done.controller.entries[0].written == payload.len
+        assert lb_holds(room.clone(), "payload.bin", payload)?
+        assert !lb_exists(room, "payload.bin.bloodflow-part")
+    }
+}
+
+/// A deterministic payload of exactly `length` bytes: the alphabet and digits, repeated.
+priv fn lb_payload_of(length: u64) -> str {
+    let letters: str = "abcdefghijklmnopqrstuvwxyz0123456789"
+    let out: str = std.text.with_capacity(length)
+    let i: u64 = 0u64
+    while i < length {
+        let at: u64 = i % letters.len
+        out.push(letters[at..at + 1u64].clone())
+        i = i + 1u64
+    }
+    out
+}
+
+/// The head of a `200` for `total` bytes, without the body: the split point of a slow response.
+priv fn lb_head_for(total: u64) -> str {
+    let out: str = std.text.with_capacity(96u64)
+    out.push("HTTP/1.1 200 OK\r\nContent-Length: ")
+    std.text.push_u64(mut out, total)
+    out.push("\r\nContent-Type: application/octet-stream\r\n\r\n")
+    out
+}
+
+/// Sends `response` to `peer` in two halves, `delay_ms` apart, then closes the peer.
+///
+/// The peer is consumed here, on every path, so a failed send cannot leak it. The listener
+/// stays with the caller: a server with more connections to serve keeps it open.
+priv fn lb_send_slow(
+    move peer: std.os.Fd,
+    response: str,
+    split_at: u64,
+    delay_ms: u64,
+) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let sent: bool = try {
+        let _counted: u64 = lb_drain(peer)?
+        let first: [u8] = std.bytes.of_str(response[0u64..split_at].clone())
+        let rest: [u8] = std.bytes.of_str(response[split_at..response.len].clone())
+        std.sys.Net.send(peer, first)?
+        std.time.sleep(std.time.nanos(delay_ms * 1_000_000u64))
+        std.sys.Net.send(peer, rest)?
+        std.sys.Net.shutdown_write(peer)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    std.sys.Net.close_quiet(move peer)
+    sent
+}
+
+/// Accepts one peer on `listener`, or nothing when the accept fails. The listener stays open
+/// either way; the caller closes it.
+priv fn lb_accept(listener: std.os.Fd) -> Option<std.os.Fd> needs { std.sys.Net } {
+    let peer: std.Result<std.os.Fd, std.sys.IoError> = try {
+        std.Result.Ok { value: std.sys.Net.accept(listener)? }
+    } catch {
+        err => std.Result.Err { error: err },
+    }
+    match peer {
+        .Ok { value } => .Some(value),
+        .Err { .. } => .None,
+    }
+}
+
+/// Serves one response in two halves, `delay_ms` apart, on an ephemeral port.
+///
+/// The pause between halves is what makes mid-transfer progress, pause and cancel observable:
+/// the transfer stores the first half, blocks waiting for the second, and the other thread acts
+/// while it waits. Without the pause the transfer would finish before any other thread could act.
+priv fn lb_serve_slow(
+    port_out: std.sync.Channel<u64>,
+    response: str,
+    split_at: u64,
+    delay_ms: u64,
+) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let served: bool = try {
+        let (listener, port) = lb_listen()?
+        let _sent = port_out.send(port.to_u64())
+        let peer: Option<std.os.Fd> = lb_accept(listener)
+        match peer {
+            .None => {
+                std.sys.Net.close_quiet(move listener)
+                false
+            }
+            .Some(value) => {
+                let sent: bool = lb_send_slow(move value, response, split_at, delay_ms)
+                std.sys.Net.close_quiet(move listener)
+                sent
+            }
+        }
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    served
+}
+
+/// Serves two responses on one port: the first in two halves `delay_ms` apart, the second whole.
+///
+/// The pause test's server: the first connection is interrupted by a pause, and the second is
+/// the resume that follows it. The second answer is a whole `200`, so the resume restarts from
+/// zero — the server ignored the range — which is the behaviour under test there, not the range
+/// continuation the resumed-path test already proves.
+priv fn lb_serve_slow_then_whole(
+    port_out: std.sync.Channel<u64>,
+    first: str,
+    split_at: u64,
+    delay_ms: u64,
+    second: str,
+) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let served: bool = try {
+        let (listener, port) = lb_listen()?
+        let _sent = port_out.send(port.to_u64())
+        let peer: Option<std.os.Fd> = lb_accept(listener)
+        match peer {
+            .None => {
+                std.sys.Net.close_quiet(move listener)
+                false
+            }
+            .Some(value) => {
+                let slow: bool = lb_send_slow(move value, first, split_at, delay_ms)
+                if !slow {
+                    std.sys.Net.close_quiet(move listener)
+                    return false
+                }
+                let next: Option<std.os.Fd> = lb_accept(listener)
+                match next {
+                    .None => {
+                        std.sys.Net.close_quiet(move listener)
+                        false
+                    }
+                    .Some(second_peer) => {
+                        let ok: bool = lb_answer(move second_peer, second)
+                        std.sys.Net.close_quiet(move listener)
+                        ok
+                    }
+                }
+            }
+        }
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    served
+}
+
+/// The port the forked server sent back, or zero when the server never answered.
+///
+/// A failed receive means the server could not bind, so the fork already returned and nothing
+/// is left blocked on an accept — and the download that dials port zero fails, so the test
+/// reports it through its own assertions rather than through a `?` exit that would skip the
+/// server's join.
+priv fn lb_port(port_out: std.sync.Channel<u64>) -> u16 {
+    let port: u16 = try {
+        port_out.recv()?.to_u16()
+    } catch {
+        std.sync.ChannelClosed { .. } => 0u16,
+    }
+    port
+}
+
+/// The settings for a room whose shutdown policy discards partials: the cancel test's policy.
+priv fn lb_settings_discard(room: str) -> Settings {
+    Settings {
+        directory: room.clone(),
+        max_concurrent: 3u64,
+        theme: bloodflow.ui.Preference.System,
+        notifications: true,
+        conflict: Conflict.Refuse,
+        shutdown: ShutdownPolicy.DiscardPartials,
+    }
+}
+
+test "live progress is reported while a transfer is on the wire" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Live,
+        std.sys.Clock.Live, bloodflow.storage.StorageSink.File, std.tasks.PoolTasks,
+    } {
+        let room: str = lb_room("bloodflow-pump-progress")?
+        defer { let _ = (try std.sys.Fs.remove_tree(room.clone())).ok() }
+        let payload: str = lb_payload_of(20_000u64)
+        let head: str = lb_head_for(20_000u64)
+        let response: str = "${head}${payload}"
+        let split_at: u64 = head.len + 8192u64
+        let live: PumpLive = lb_live()
+        defer { PumpLive.release(move live) }
+        let port_out: std.sync.Channel<u64> = std.sync.Channel.new(1u64)
+        scope {
+            let server = fork { lb_serve_slow(port_out, response, split_at, 1_000u64) }
+            let port: u16 = lb_port(port_out)
+            let opened: Controller = Controller.open(Settings.defaults(room.clone()))
+            let .Queued { id, controller: q } =
+                Controller.add(opened, lb_url(port, "/payload.bin"), LB_CREATED_MS) else {
+                assert false
+            }
+            let started: PumpStarted = lb_pump_next(q)
+            // The observer reads the live window while the transfer is blocked on the second
+            // half: 300 ms in, the first 8 KiB window is stored and the rest has not arrived.
+            let observer = fork {
+                std.time.sleep(std.time.nanos(300_000_000u64))
+                PumpLive.progress(live, id)
+            }
+            let done: PumpFinished = lb_pump_finish(started, live)
+            let seen: Option<bloodflow.download.ChunkProgress> =
+                std.tasks.Task.join_ok(move observer)
+            assert std.tasks.Task.join_ok(move server)
+            match seen {
+                .Some(p) => {
+                    assert p.written == 8192u64
+                    assert p.expected == .Some(20_000u64)
+                    assert p.rate_bps > 0u64
+                    assert p.eta_ms is .Some
+                },
+                .None => assert false,
+            }
+            assert done.result.outcome is .Completed
+            assert done.controller.entries[0].status is .Completed
+            assert done.controller.entries[0].written == 20_000u64
+            // The window clears when the transfer settles: no stale progress after completion.
+            assert PumpLive.progress(live, id) is .None
+        }
+        std.sync.Channel.release(move port_out)
+        assert lb_holds(room.clone(), "payload.bin", payload)?
+    }
+}
+
+test "a cancel mid-transfer stops the download and discards the partial when asked" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Live,
+        std.sys.Clock.Live, bloodflow.storage.StorageSink.File, std.tasks.PoolTasks,
+    } {
+        let room: str = lb_room("bloodflow-pump-cancel-discard")?
+        defer { let _ = (try std.sys.Fs.remove_tree(room.clone())).ok() }
+        let payload: str = lb_payload_of(20_000u64)
+        let head: str = lb_head_for(20_000u64)
+        let response: str = "${head}${payload}"
+        let split_at: u64 = head.len + 8192u64
+        let live: PumpLive = lb_live()
+        defer { PumpLive.release(move live) }
+        let port_out: std.sync.Channel<u64> = std.sync.Channel.new(1u64)
+        scope {
+            let server = fork { lb_serve_slow(port_out, response, split_at, 1_000u64) }
+            let port: u16 = lb_port(port_out)
+            let opened: Controller = Controller.open(lb_settings_discard(room.clone()))
+            let .Queued { id, controller: q } =
+                Controller.add(opened, lb_url(port, "/payload.bin"), LB_CREATED_MS) else {
+                assert false
+            }
+            let started: PumpStarted = lb_pump_next(q)
+            // The canceller waits until the transfer is blocked on the second half, then
+            // asks for the stop through the live handle.
+            let canceller = fork {
+                std.time.sleep(std.time.nanos(100_000_000u64))
+                PumpLive.request_cancel(live, id)
+            }
+            let done: PumpFinished = lb_pump_finish(started, live)
+            let _ = std.tasks.Task.join_ok(move canceller)
+            assert std.tasks.Task.join_ok(move server)
+            assert done.result.outcome is .Cancelled
+            assert done.result.progress.written > 0u64
+            assert done.result.progress.written < 20_000u64
+            // A cancelled row is gone from the queue, and the discard policy took the
+            // partial, the record and the published file with it.
+            assert done.controller.entries.is_empty()
+            assert !lb_exists(room.clone(), "payload.bin.bloodflow-part")
+            assert !lb_exists(room.clone(), bloodflow.download.record_name("payload.bin"))
+            assert !lb_exists(room.clone(), "payload.bin")
+        }
+        std.sync.Channel.release(move port_out)
+    }
+}
+
+test "a cancel mid-transfer keeps the partial and its record under KeepPartials" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Live,
+        std.sys.Clock.Live, bloodflow.storage.StorageSink.File, std.tasks.PoolTasks,
+    } {
+        let room: str = lb_room("bloodflow-pump-cancel-keep")?
+        defer { let _ = (try std.sys.Fs.remove_tree(room.clone())).ok() }
+        let payload: str = lb_payload_of(20_000u64)
+        let head: str = lb_head_for(20_000u64)
+        let response: str = "${head}${payload}"
+        let split_at: u64 = head.len + 8192u64
+        let live: PumpLive = lb_live()
+        defer { PumpLive.release(move live) }
+        let port_out: std.sync.Channel<u64> = std.sync.Channel.new(1u64)
+        scope {
+            let server = fork { lb_serve_slow(port_out, response, split_at, 1_000u64) }
+            let port: u16 = lb_port(port_out)
+            let opened: Controller = Controller.open(Settings.defaults(room.clone()))
+            let .Queued { id, controller: q } =
+                Controller.add(opened, lb_url(port, "/payload.bin"), LB_CREATED_MS) else {
+                assert false
+            }
+            let started: PumpStarted = lb_pump_next(q)
+            let canceller = fork {
+                std.time.sleep(std.time.nanos(100_000_000u64))
+                PumpLive.request_cancel(live, id)
+            }
+            let done: PumpFinished = lb_pump_finish(started, live)
+            let _ = std.tasks.Task.join_ok(move canceller)
+            assert std.tasks.Task.join_ok(move server)
+            assert done.result.outcome is .Cancelled
+            assert done.result.progress.written > 0u64
+            assert done.result.progress.written < 20_000u64
+            assert done.controller.entries.is_empty()
+            // The row is gone, but the partial and its record stay, at exactly the bytes the
+            // cancelled transfer stored — a later re-add resumes from there.
+            assert lb_exists(room.clone(), "payload.bin.bloodflow-part")
+            assert lb_size(lb_staging(room.clone(), "payload.bin"))
+                == done.result.progress.written
+            assert lb_exists(room.clone(), bloodflow.download.record_name("payload.bin"))
+            assert !lb_exists(room.clone(), "payload.bin")
+        }
+        std.sync.Channel.release(move port_out)
+    }
+}
+
+test "a pause mid-transfer through the pump checkpoints the partial and a resume completes it" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Live,
+        std.sys.Clock.Live, bloodflow.storage.StorageSink.File, std.tasks.PoolTasks,
+    } {
+        let room: str = lb_room("bloodflow-pump-pause")?
+        defer { let _ = (try std.sys.Fs.remove_tree(room.clone())).ok() }
+        let payload: str = lb_payload_of(20_000u64)
+        let head: str = lb_head_for(20_000u64)
+        let first: str = "${head}${payload}"
+        let split_at: u64 = head.len + 8192u64
+        let live: PumpLive = lb_live()
+        defer { PumpLive.release(move live) }
+        let port_out: std.sync.Channel<u64> = std.sync.Channel.new(1u64)
+        scope {
+            let server = fork {
+                lb_serve_slow_then_whole(
+                    port_out, first, split_at, 1_000u64, lb_body_response(payload.clone()),
+                )
+            }
+            let port: u16 = lb_port(port_out)
+            let opened: Controller = Controller.open(Settings.defaults(room.clone()))
+            let .Queued { id, controller: q } =
+                Controller.add(opened, lb_url(port, "/payload.bin"), LB_CREATED_MS) else {
+                assert false
+            }
+            let started: PumpStarted = lb_pump_next(q)
+            // The pauser waits until the transfer is blocked on the second half, then asks
+            // for the stop through the live handle.
+            let pauser = fork {
+                std.time.sleep(std.time.nanos(100_000_000u64))
+                PumpLive.request_pause(live, id)
+            }
+            let done: PumpFinished = lb_pump_finish(started, live)
+            let _ = std.tasks.Task.join_ok(move pauser)
+            assert done.result.outcome is .Paused
+            assert done.controller.entries[0].status is .Paused
+            assert done.controller.entries[0].error is .None
+            assert done.result.progress.written > 0u64
+            assert done.result.progress.written < 20_000u64
+            assert lb_exists(room.clone(), "payload.bin.bloodflow-part")
+            assert lb_exists(room.clone(), bloodflow.download.record_name("payload.bin"))
+            // The resume goes back through the pump. The server answers the range request
+            // with the whole file, so the partial is abandoned and the body written again
+            // from zero — which is the restart the result reports.
+            let again: Controller = Controller.resume(done.controller, id)
+            let continued: PumpStarted = lb_pump_next(again)
+            assert continued.resumed
+            let finished: PumpFinished = lb_pump_finish(continued, live)
+            assert std.tasks.Task.join_ok(move server)
+            assert finished.result.outcome is .Completed
+            assert finished.result.restarted
+            assert finished.controller.entries[0].status is .Completed
+            assert finished.controller.entries[0].written == 20_000u64
+        }
+        std.sync.Channel.release(move port_out)
+        assert lb_holds(room.clone(), "payload.bin", payload)?
+    }
+}
+
+test "a download cut short on its fresh first attempt resumes through the pump" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Live,
+        std.sys.Clock.Live, bloodflow.storage.StorageSink.File,
+    } {
+        let room: str = lb_room("bloodflow-pump-bootstrap")?
+        defer { let _ = (try std.sys.Fs.remove_tree(room.clone())).ok() }
+        let payload: str = lb_payload()
+        let tag: str = "\"v1\""
+        let (listener, port) = lb_listen()?
+        let .Queued { id, controller: q } =
+            Controller.add(Controller.open(Settings.defaults(room.clone())),
+                lb_url(port, "/payload.bin"), LB_CREATED_MS) else { assert false }
+        let live: PumpLive = lb_live()
+        defer { PumpLive.release(move live) }
+
+        // First leg through the pump: the pump always takes the resumed pair, so the cut
+        // body leaves a partial file and a recovery record instead of being aborted — the
+        // fresh finish would have left nothing to resume from.
+        let started: PumpStarted = lb_pump_next(q)
+        assert started.resumed
+        let cut: str = lb_cut_response(payload[0u64..100u64].clone(), payload.len, tag)
+        assert lb_served_keep(listener, cut)
+        let first: PumpFinished = lb_pump_finish(started, live)
+        assert !first.result.is_completed()
+        assert first.controller.entries[0].status is .Failed
+        assert first.controller.entries[0].written == 100u64
+        assert lb_exists(room.clone(), "payload.bin.bloodflow-part")
+        assert lb_exists(room.clone(), bloodflow.download.record_name("payload.bin"))
+
+        // Second leg through the pump: the row goes back in the queue, and the pump
+        // continues it from byte 100 instead of restarting it.
+        let again: Controller = Controller.resume(first.controller, id)
+        let continued: PumpStarted = lb_pump_next(again)
+        assert continued.id == id
+        assert continued.resumed
+        let finished_at: u64 = payload.len - 1u64
+        let rest: str = lb_partial_response(
+            payload[100u64..payload.len].clone(), 100u64, finished_at, payload.len, tag.clone(),
+        )
+        assert lb_served_keep(listener, rest)
+        std.sys.Net.close_quiet(move listener)
+        let done: PumpFinished = lb_pump_finish(continued, live)
+        assert done.result.outcome is .Completed
+        assert done.result.resumed_from == 100u64
+        assert done.controller.entries[0].status is .Completed
+        assert done.controller.entries[0].written == payload.len
+        assert lb_holds(room.clone(), "payload.bin", payload)?
+        assert !lb_exists(room, "payload.bin.bloodflow-part")
     }
 }

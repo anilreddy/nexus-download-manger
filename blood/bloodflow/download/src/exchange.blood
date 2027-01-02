@@ -19,6 +19,14 @@ pub struct Plan {
     pub limits: bloodflow.wire.Limits,
     /// The read window: the most body bytes one piece may carry.
     pub window: u64,
+    /// Milliseconds a connect attempt may take: `bloodflow.config.DownloadsConfig`'s
+    /// `connect_timeout_ms`, carried so a redirect hop dials under the same bound as the first.
+    pub connect_timeout_ms: u64,
+    /// Milliseconds a whole request may take: `bloodflow.config.DownloadsConfig`'s
+    /// `request_timeout_ms`. Recorded, not enforced: Blood 0.0.30's `std.sys.Net` offers no read
+    /// or transfer deadline, so a stalled body reads until the peer closes or fails; the value is
+    /// kept so a later phase that can enforce it does not have to re-derive it.
+    pub request_timeout_ms: u64,
 }
 
 /// A download that has started: either a live connection with its request queued, or the reason it
@@ -87,13 +95,49 @@ pub fn default_window() -> u64 {
     8192u64
 }
 
+/// The connect timeout `begin` uses unless a caller says otherwise: 10 seconds, the default of
+/// `bloodflow.config.DownloadsConfig.connect_timeout_ms`.
+pub fn default_connect_timeout_ms() -> u64 {
+    10_000u64
+}
+
+/// The request timeout `begin` records unless a caller says otherwise: 300 seconds, the default
+/// of `bloodflow.config.DownloadsConfig.request_timeout_ms`. Recorded, not enforced: see
+/// [[Plan.request_timeout_ms]].
+pub fn default_request_timeout_ms() -> u64 {
+    300_000u64
+}
+
+/// The most redirect hops one exchange follows: 5, the default of
+/// `bloodflow.config.DownloadsConfig.max_redirects`.
+pub fn max_redirects() -> u64 {
+    5u64
+}
+
+/// The redirect statuses this phase follows, when they carry a `Location`: 301, 302, 303, 307 and
+/// 308. Other `3xx` statuses are not followed: `300` offers a choice rather than a destination,
+/// `304` says the resource is unchanged rather than moved, and `305` names a proxy rather than the
+/// resource. The request is always a `GET`, so the resubmission rules that separate 303 from 307
+/// and 308 do not apply here.
+pub fn is_followed_redirect(status: u16) -> bool {
+    status == 301u16 || status == 302u16 || status == 303u16 || status == 307u16 || status == 308u16
+}
+
+/// A deadline for `connect_timeout_ms` milliseconds from now, as the socket layer reads it.
+pub fn connect_deadline(connect_timeout_ms: u64) -> std.os.Timespec {
+    std.os.Timespec {
+        sec: (connect_timeout_ms / 1000u64).to_i64(),
+        nsec: ((connect_timeout_ms % 1000u64) * 1_000_000u64).to_i64(),
+    }
+}
+
 /// Validates, dials and writes the request, answering either a live exchange or the refusal.
 ///
 /// The steps are the phase's own, and each refuses before the next one runs: the URL, through
 /// [[Target.parse]]; `https`, refused here because no verified TLS stack exists at 0.0.30; the
 /// destination, through `bloodflow.http.Destination.issues`; the file name, through
 /// `bloodflow.core.is_safe_filename`; the endpoint, through `bloodflow.net.Endpoint.parse`; the connection,
-/// through `bloodflow.net.Connection.open`; and the request bytes, written once.
+/// through `bloodflow.net.Connection.open_with_timeout` under [[default_connect_timeout_ms]]; and the request bytes, written once.
 ///
 /// Nothing is read here. A real download calls `begin` and then `finish` immediately; a test calls
 /// `begin`, lets a loopback server answer, and then calls `finish` — the only order in which one
@@ -105,8 +149,35 @@ pub fn begin(
     limits: bloodflow.wire.Limits,
     window: u64,
 ) -> Begun needs { std.sys.Dns, std.sys.Net } {
+    begin_with_timeouts(
+        url,
+        destination,
+        policy,
+        limits,
+        window,
+        default_connect_timeout_ms(),
+        default_request_timeout_ms(),
+    )
+}
+
+/// [[begin]] with the timeouts stated: `connect_timeout_ms` bounds each dial, including every
+/// redirect hop's dial, and `request_timeout_ms` is recorded on the plan for a later phase to
+/// enforce — Blood 0.0.30 offers no read deadline, so it bounds nothing today. A connect timeout
+/// of zero is a deadline of zero: the dial is refused at once rather than repaired into a default.
+pub fn begin_with_timeouts(
+    url: str,
+    destination: bloodflow.http.Destination,
+    policy: bloodflow.storage.OverwritePolicy,
+    limits: bloodflow.wire.Limits,
+    window: u64,
+    connect_timeout_ms: u64,
+    request_timeout_ms: u64,
+) -> Begun needs { std.sys.Dns, std.sys.Net } {
     let attempt: std.Result<Begun, FetchError> = try {
-        let begun: Begun = dial(url.clone(), destination, policy, limits, window)?
+        let begun: Begun = dial(
+            url.clone(), destination, policy, limits, window, connect_timeout_ms,
+            request_timeout_ms,
+        )?
         std.Result.Ok { value: begun }
     } catch {
         err => std.Result.Err { error: err },
@@ -124,6 +195,8 @@ fn dial(
     policy: bloodflow.storage.OverwritePolicy,
     limits: bloodflow.wire.Limits,
     window: u64,
+    connect_timeout_ms: u64,
+    request_timeout_ms: u64,
 ) -> Begun needs { std.sys.Dns, std.sys.Net } fails { FetchError } {
     let target: Target = Target.parse(url.clone())?
     if target.secure {
@@ -138,7 +211,9 @@ fn dial(
         err => fail FetchError.from_network(err),
     }
     let connection: bloodflow.net.Connection = try {
-        let opened: bloodflow.net.Connection = bloodflow.net.Connection.open(endpoint)?
+        let opened: bloodflow.net.Connection = bloodflow.net.Connection.open_with_timeout(
+            endpoint, connect_deadline(connect_timeout_ms),
+        )?
         opened
     } catch {
         err => fail FetchError.from_network(err),
@@ -161,6 +236,8 @@ fn dial(
             policy: policy,
             limits: limits,
             window: window,
+            connect_timeout_ms: connect_timeout_ms,
+            request_timeout_ms: request_timeout_ms,
         },
     }
 }
@@ -170,36 +247,192 @@ fn dial(
 /// Every exit closes the connection; every exit after the destination was opened either finalizes it —
 /// only when the body ended and the stored length is the promised length — or aborts it, so a failed
 /// download leaves no staging file behind and no partial file under the published name.
+///
+/// A redirect is followed, not refused, when it names a destination this phase can speak: an
+/// http-to-http hop, at most [[max_redirects]] of them, with the `Location` resolved against the
+/// URL that was asked for. A hop to `https` is refused with `TlsUnavailable`, a hop to any other
+/// scheme with `InvalidTarget`, a hop back to a URL already visited with a loop refusal, and a
+/// sixth hop with the redirect itself — each time with nothing stored and nothing left behind.
 pub fn finish(move begun: Begun)
-    -> DownloadResult needs { std.sys.Net, bloodflow.storage.StorageSink } {
+    -> DownloadResult needs { std.sys.Dns, std.sys.Net, bloodflow.storage.StorageSink } {
+    let visited: Vec<str> = Vec.new()
+    finish_hops(move begun, 0u64, visited)
+}
+
+/// [[finish]] with the redirect chain so far: `hops` followed, `visited` URLs asked for.
+fn finish_hops(move begun: Begun, hops: u64, visited: Vec<str>)
+    -> DownloadResult needs { std.sys.Dns, std.sys.Net, bloodflow.storage.StorageSink } {
     match begun {
         .Refused { url, error } => refused_result(url, error),
-        .Ready { connection, plan } => respond(move connection, plan),
+        .Ready { connection, plan } => {
+            let seen: Vec<str> = visited.clone()
+            seen.push(plan.target.url.clone())
+            respond_hops(move connection, plan, hops, seen)
+        }
     }
 }
 
 /// The rest of the exchange, once a request is on the wire.
-fn respond(move connection: bloodflow.net.Connection, plan: Plan)
-    -> DownloadResult needs { std.sys.Net, bloodflow.storage.StorageSink } {
+fn respond_hops(
+    move connection: bloodflow.net.Connection,
+    plan: Plan,
+    hops: u64,
+    visited: Vec<str>,
+) -> DownloadResult needs { std.sys.Dns, std.sys.Net, bloodflow.storage.StorageSink } {
     match bloodflow.wire.ResponseStream.open(move connection, plan.limits) {
         .Failed { error } => stopped(plan, FetchError.from_protocol(error)),
-        .Ready { head, stream } => with_head(move stream, head, plan),
+        .Ready { head, stream } => with_head_hops(move stream, head, plan, hops, visited),
     }
 }
 
 /// The response head, and the verdict its status line earns.
-fn with_head(move stream: bloodflow.wire.ResponseStream, head: bloodflow.wire.Head, plan: Plan)
-    -> DownloadResult needs { std.sys.Net, bloodflow.storage.StorageSink } {
-    let status: u16 = bloodflow.wire.Head.status_code(head)
-    if status < 200u16 || status >= 300u16 {
-        let reason: str = bloodflow.wire.Head.reason(head)
-        let location: Option<str> = bloodflow.wire.Head.get(head, "location")
-        bloodflow.wire.ResponseStream.close(move stream)
-        let answer: DownloadResult = stopped(plan, status_refusal(status, reason, location))
-        answer.head = .Some(head.clone())
-        return answer
+fn with_head_hops(
+    move stream: bloodflow.wire.ResponseStream,
+    head: bloodflow.wire.Head,
+    plan: Plan,
+    hops: u64,
+    visited: Vec<str>,
+) -> DownloadResult needs { std.sys.Dns, std.sys.Net, bloodflow.storage.StorageSink } {
+    match head_verdict(head.clone(), plan.target.url.clone(), hops, visited.clone()) {
+        .Stream => open_and_stream(move stream, head, plan),
+        .Follow { url } => {
+            bloodflow.wire.ResponseStream.close(move stream)
+            finish_hops(follow_begin(url, plan), hops + 1u64, visited)
+        }
+        .Refuse { error } => {
+            bloodflow.wire.ResponseStream.close(move stream)
+            let answer: DownloadResult = stopped(plan, error)
+            answer.head = .Some(head.clone())
+            answer
+        }
     }
-    open_and_stream(move stream, head, plan)
+}
+
+/// What a response head asks the exchange to do next.
+enum HeadVerdict {
+    /// A success status: open the destination and stream the body.
+    Stream,
+    /// A followed redirect: begin a fresh exchange at `url`.
+    Follow { url: str },
+    /// A status this phase does not act on, with the refusal it earns.
+    Refuse { error: FetchError },
+}
+
+/// The verdict for `head`: stream it, follow it, or refuse it.
+///
+/// A success status streams. A followed redirect status with a `Location` resolves it against
+/// `base_url`, the URL that was asked for: a target already visited is a loop, a sixth hop is one
+/// too many, and a target this phase cannot speak is refused by the resolver itself. Anything
+/// else is the refusal [[status_refusal]] states. Shared by the fresh and resumed exchanges:
+/// both follow the same redirects, and both refuse the same ones.
+fn head_verdict(
+    head: bloodflow.wire.Head,
+    base_url: str,
+    hops: u64,
+    visited: Vec<str>,
+) -> HeadVerdict {
+    let status: u16 = bloodflow.wire.Head.status_code(head)
+    if status >= 200u16 && status < 300u16 {
+        return .Stream
+    }
+    let location: Option<str> = bloodflow.wire.Head.get(head, "location")
+    if is_followed_redirect(status) {
+        match location {
+            .Some(target) => {
+                let resolved: std.Result<str, FetchError> = try {
+                    std.Result.Ok {
+                        value: resolve_location(
+                            base_url.clone(), target.clone(),
+                        )?,
+                    }
+                } catch {
+                    err => std.Result.Err { error: err },
+                }
+                match resolved {
+                    .Err { error } => return .Refuse { error: error },
+                    .Ok { value: url } => {
+                        if visited_contains(visited, url.clone()) {
+                            return .Refuse {
+                                error: FetchError.RedirectLoop {
+                                    status: status, location: url,
+                                },
+                            }
+                        }
+                        if hops >= max_redirects() {
+                            return .Refuse {
+                                error: FetchError.RedirectNotFollowed {
+                                    status: status, location: url,
+                                },
+                            }
+                        }
+                        return .Follow { url: url }
+                    }
+                }
+            }
+            .None => (),
+        }
+    }
+    .Refuse { error: status_refusal(status, bloodflow.wire.Head.reason(head), location) }
+}
+
+/// Begins the fresh exchange a redirect hop asks for: the plan's destination, policy, limits,
+/// window and timeouts, under the new URL. The file name is the plan's own — the name the first
+/// request derived, or the one the caller stated — so a hop never renames the file.
+fn follow_begin(url: str, plan: Plan) -> Begun needs { std.sys.Dns, std.sys.Net } {
+    let destination: bloodflow.http.Destination = bloodflow.http.Destination {
+        directory: plan.directory.clone(),
+        filename: .Some(plan.filename.clone()),
+    }
+    begin_with_timeouts(
+        url,
+        destination,
+        plan.policy,
+        plan.limits,
+        plan.window,
+        plan.connect_timeout_ms,
+        plan.request_timeout_ms,
+    )
+}
+
+/// Whether `visited` already holds `url`, compared byte for byte.
+fn visited_contains(visited: Vec<str>, url: str) -> bool {
+    for seen in visited {
+        if seen == url {
+            return true
+        }
+    }
+    false
+}
+
+/// `location` resolved against `base`, as a URL this phase may dial.
+///
+/// Resolution is `std.url.Url.resolve` — RFC 3986 reference resolution, so a relative path, an
+/// absolute path, a scheme-relative reference and a bare query are all read the way a browser
+/// reads them. What comes back is judged by the same rules as a URL the caller wrote: an `https`
+/// target is refused with `TlsUnavailable`, any other non-http scheme with `UnsupportedScheme`,
+/// and a reference that does not resolve at all with `InvalidUrl`.
+pub fn resolve_location(base: str, location: str) -> str fails { FetchError } {
+    let parsed: std.url.Url = try {
+        std.url.parse(base.clone())?
+    } catch {
+        std.Malformed { .. } => fail FetchError.InvalidUrl {
+            detail: "the URL that redirected is not a well-formed absolute URL",
+        },
+    }
+    let resolved: std.url.Url = try {
+        parsed.resolve(location.clone())?
+    } catch {
+        std.Malformed { .. } => fail FetchError.InvalidUrl {
+            detail: "the redirect location is not a usable reference",
+        },
+    }
+    let href: str = resolved.href()
+    // The resolved URL is judged exactly as a caller-written one would be.
+    let target: Target = Target.parse(href.clone())?
+    if target.secure {
+        fail FetchError.TlsUnavailable { host: target.host.clone() }
+    }
+    href
 }
 
 /// A success status: open the destination, then stream into it.
@@ -345,6 +578,347 @@ fn stream_body(
     }
 }
 
+/// Streams the body in windows, reporting each stored window and asking after each one whether to
+/// keep going — the chunked finish the controller pump wires into.
+///
+/// The contract, exactly:
+///
+/// - `on_chunk` is called once per stored window, with the [[ChunkProgress]] that window produced:
+///   body bytes delivered, bytes the storage accepted, the length the response promised, the
+///   window count, the nanoseconds since this call started, and the rate and estimate
+///   [[sample_rate]] measured from them. It is never called for a window that was not stored.
+/// - `should_stop` is consulted once before the first read and after every reported window, with
+///   the same progress the report carried (zeros and the promised length before the first read).
+///   `.Continue` keeps reading; `.Cancel` stops the transfer at once; `.Pause` stops it at once.
+/// - A stop closes the connection and aborts the destination, so no staging file and no partial
+///   file remain under the published name, and answers a [[DownloadResult]] whose outcome is
+///   `.Cancelled` or `.Paused`, whose progress is the bytes stored when the stop was asked for,
+///   whose chunk count is the windows stored, and whose error is the matching [[FetchError]].
+/// - Redirects are followed exactly as [[finish]] follows them, under the same rules and the same
+///   hop budget, with the timer running across hops: the elapsed time covers the whole exchange,
+///   not one hop.
+/// - Every other ending is [[finish]]'s ending, byte for byte: completion, empty body, length
+///   mismatch, storage refusal and protocol failure all report what `finish` reports for them.
+///
+/// The two hooks are plain function values. They must not read a clock, open a socket or touch a
+/// file: the finisher owns the timer and the transfer, and a hook that did either would make the
+/// progress it reports depend on work outside the transfer. A hook that needs shared state closes
+/// over it — a `std.sync.Mutex`, for example — and the finisher calls the hooks on its own thread,
+/// so no hook ever runs concurrently with another call of itself.
+pub fn finish_chunked(
+    move begun: Begun,
+    on_chunk: (ChunkProgress) -> () from { on_chunk },
+    should_stop: (ChunkProgress) -> PumpDecision from { should_stop },
+) -> DownloadResult needs { std.sys.Clock, std.sys.Dns, std.sys.Net, bloodflow.storage.StorageSink } {
+    let timer: std.time.Timer = std.time.Timer.start()
+    let visited: Vec<str> = Vec.new()
+    finish_chunked_hops(move begun, 0u64, visited, timer, on_chunk, should_stop)
+}
+
+/// [[finish_chunked]] with the redirect chain so far.
+fn finish_chunked_hops(
+    move begun: Begun,
+    hops: u64,
+    visited: Vec<str>,
+    timer: std.time.Timer,
+    on_chunk: (ChunkProgress) -> () from { on_chunk },
+    should_stop: (ChunkProgress) -> PumpDecision from { should_stop },
+) -> DownloadResult needs { std.sys.Clock, std.sys.Dns, std.sys.Net, bloodflow.storage.StorageSink } {
+    match begun {
+        .Refused { url, error } => refused_result(url, error),
+        .Ready { connection, plan } => {
+            let seen: Vec<str> = visited.clone()
+            seen.push(plan.target.url.clone())
+            respond_chunked_hops(
+                move connection, plan, hops, seen, timer, on_chunk, should_stop,
+            )
+        }
+    }
+}
+
+/// The rest of the chunked exchange, once a request is on the wire.
+fn respond_chunked_hops(
+    move connection: bloodflow.net.Connection,
+    plan: Plan,
+    hops: u64,
+    visited: Vec<str>,
+    timer: std.time.Timer,
+    on_chunk: (ChunkProgress) -> () from { on_chunk },
+    should_stop: (ChunkProgress) -> PumpDecision from { should_stop },
+) -> DownloadResult needs { std.sys.Clock, std.sys.Dns, std.sys.Net, bloodflow.storage.StorageSink } {
+    match bloodflow.wire.ResponseStream.open(move connection, plan.limits) {
+        .Failed { error } => stopped(plan, FetchError.from_protocol(error)),
+        .Ready { head, stream } => with_head_chunked_hops(
+            move stream, head, plan, hops, visited, timer, on_chunk, should_stop,
+        ),
+    }
+}
+
+/// The response head, and the verdict its status line earns, for the chunked exchange.
+fn with_head_chunked_hops(
+    move stream: bloodflow.wire.ResponseStream,
+    head: bloodflow.wire.Head,
+    plan: Plan,
+    hops: u64,
+    visited: Vec<str>,
+    timer: std.time.Timer,
+    on_chunk: (ChunkProgress) -> () from { on_chunk },
+    should_stop: (ChunkProgress) -> PumpDecision from { should_stop },
+) -> DownloadResult needs { std.sys.Clock, std.sys.Dns, std.sys.Net, bloodflow.storage.StorageSink } {
+    match head_verdict(head.clone(), plan.target.url.clone(), hops, visited.clone()) {
+        .Stream => open_and_stream_chunked(
+            move stream, head, plan, timer, on_chunk, should_stop,
+        ),
+        .Follow { url } => {
+            bloodflow.wire.ResponseStream.close(move stream)
+            let next: Begun = follow_begin(url, plan)
+            finish_chunked_hops(move next, hops + 1u64, visited, timer, on_chunk, should_stop)
+        }
+        .Refuse { error } => {
+            bloodflow.wire.ResponseStream.close(move stream)
+            let answer: DownloadResult = stopped(plan, error)
+            answer.head = .Some(head.clone())
+            answer
+        }
+    }
+}
+
+/// A success status for the chunked exchange: consult the stop hook before opening the
+/// destination, then stream into it.
+///
+/// The stop is consulted before anything is created, so a transfer that is already stopped when
+/// it starts leaves no staging file behind: the answer carries the stop's outcome and zero
+/// progress, and the head it just read.
+fn open_and_stream_chunked(
+    move stream: bloodflow.wire.ResponseStream,
+    head: bloodflow.wire.Head,
+    plan: Plan,
+    timer: std.time.Timer,
+    on_chunk: (ChunkProgress) -> () from { on_chunk },
+    should_stop: (ChunkProgress) -> PumpDecision from { should_stop },
+) -> DownloadResult needs { std.sys.Clock, std.sys.Net, bloodflow.storage.StorageSink } {
+    let expected: Option<u64> = bloodflow.wire.Head.expected(head)
+    let elapsed: u64 = std.time.Timer.elapsed_ns(timer)
+    let at_start: ChunkProgress = ChunkProgress.of(0u64, 0u64, expected, 0u64, elapsed)
+    match should_stop(at_start) {
+        .Continue => (),
+        .Cancel => {
+            bloodflow.wire.ResponseStream.close(move stream)
+            let answer: DownloadResult = stopped(
+                plan,
+                FetchError.Cancelled {
+                    detail: "the transfer was cancelled before the first byte was read",
+                },
+            )
+            answer.progress = Transfer {
+                received: 0u64, written: 0u64, expected: expected,
+            }
+            answer.head = .Some(head.clone())
+            return answer
+        }
+        .Pause => {
+            bloodflow.wire.ResponseStream.close(move stream)
+            let answer: DownloadResult = stopped(
+                plan,
+                FetchError.Paused {
+                    detail: "the transfer was paused before the first byte was read",
+                },
+            )
+            answer.progress = Transfer {
+                received: 0u64, written: 0u64, expected: expected,
+            }
+            answer.head = .Some(head.clone())
+            return answer
+        }
+    }
+    let destination: bloodflow.http.Destination = bloodflow.http.Destination {
+        directory: plan.directory.clone(),
+        filename: .Some(plan.filename.clone()),
+    }
+    let target: bloodflow.storage.StorageTarget = bloodflow.storage.StorageTarget.of(
+        destination, plan.filename.clone(), plan.policy,
+    )
+    let accepted = bloodflow.storage.StorageSink.open(bloodflow.storage.StorageSession.initial(target))
+    if !bloodflow.storage.StorageOutcome.is_success(accepted.outcome) {
+        bloodflow.wire.ResponseStream.close(move stream)
+        let answer: DownloadResult = stopped(
+            plan,
+            FetchError.StorageOpen {
+                outcome: bloodflow.storage.StorageOutcome.as_str(accepted.outcome),
+                detail: carried(accepted.error.clone()),
+            },
+        )
+        answer.head = .Some(head.clone())
+        answer.storage = .Some(accepted)
+        return answer
+    }
+    stream_body_chunked(move stream, head, plan, accepted, timer, on_chunk, should_stop)
+}
+
+/// The chunked body loop: one wire piece, one storage chunk, one report, one stop check — until
+/// the body ends, something stops it, or the caller asks it to stop.
+///
+/// The loop is [[stream_body]] with the reporting added: the same window, the same storage
+/// contract, the same length checks and the same endings for every failure `finish` can report.
+/// The one difference is the stop: after a chunk is stored, the progress is reported and the stop
+/// hook is consulted, and a stop closes the connection, aborts the destination and answers the
+/// stop's outcome with the accounting as it stood.
+fn stream_body_chunked(
+    move stream: bloodflow.wire.ResponseStream,
+    head: bloodflow.wire.Head,
+    plan: Plan,
+    accepted: bloodflow.storage.StorageResult,
+    timer: std.time.Timer,
+    on_chunk: (ChunkProgress) -> () from { on_chunk },
+    should_stop: (ChunkProgress) -> PumpDecision from { should_stop },
+) -> DownloadResult needs { std.sys.Clock, std.sys.Net, bloodflow.storage.StorageSink } {
+    let expected: Option<u64> = bloodflow.wire.Head.expected(head)
+    let window: std.bytes.Bytes = std.bytes.Bytes.with_capacity(plan.window)
+    let current: bloodflow.wire.ResponseStream = stream
+    let holding: bloodflow.storage.StorageSession = accepted.session.clone()
+    let kept: Option<bloodflow.wire.Head> = .Some(head.clone())
+    let written: u64 = 0u64
+    let sequence: u64 = 0u64
+    loop {
+        window.clear()
+        match bloodflow.wire.ResponseStream.next(move current, mut window, plan.window) {
+            .Chunk { stream: next, length } => {
+                let piece: std.bytes.Bytes = std.bytes.Bytes.with_capacity(length)
+                std.bytes.Bytes.push_bytes(mut piece, window.view_of())
+                let chunk: bloodflow.transport.BodyChunk =
+                    bloodflow.transport.BodyChunk.of(sequence, piece)
+                let stored = bloodflow.storage.StorageSink.write(holding, chunk)
+                if !bloodflow.storage.StorageOutcome.is_success(stored.outcome) {
+                    let received: u64 = bloodflow.wire.ResponseStream.received(next)
+                    bloodflow.wire.ResponseStream.close(move next)
+                    bloodflow.storage.StorageSink.abort(stored.session)
+                    let answer: DownloadResult = stopped(
+                        plan,
+                        FetchError.StorageWrite {
+                            outcome: bloodflow.storage.StorageOutcome.as_str(stored.outcome),
+                            detail: carried(stored.error),
+                        },
+                    )
+                    answer.progress = Transfer {
+                        received: received, written: written, expected: expected,
+                    }
+                    answer.head = kept
+                    answer.chunks = sequence
+                    answer.storage = .Some(stored)
+                    return answer
+                }
+                holding = stored.session
+                written = written + length
+                sequence = sequence + 1u64
+                current = next
+                let received: u64 = bloodflow.wire.ResponseStream.received(current)
+                let progress: ChunkProgress = ChunkProgress.of(
+                    received, written, expected, sequence,
+                    std.time.Timer.elapsed_ns(timer),
+                )
+                on_chunk(progress)
+                match should_stop(progress) {
+                    .Continue => (),
+                    .Cancel => {
+                        bloodflow.wire.ResponseStream.close(move current)
+                        bloodflow.storage.StorageSink.abort(holding)
+                        let answer: DownloadResult = stopped(
+                            plan,
+                            FetchError.Cancelled {
+                                detail: "the transfer was cancelled while the body was arriving",
+                            },
+                        )
+                        answer.progress = Transfer {
+                            received: received, written: written, expected: expected,
+                        }
+                        answer.head = kept
+                        answer.chunks = sequence
+                        return answer
+                    }
+                    .Pause => {
+                        bloodflow.wire.ResponseStream.close(move current)
+                        bloodflow.storage.StorageSink.abort(holding)
+                        let answer: DownloadResult = stopped(
+                            plan,
+                            FetchError.Paused {
+                                detail: "the transfer was paused while the body was arriving",
+                            },
+                        )
+                        answer.progress = Transfer {
+                            received: received, written: written, expected: expected,
+                        }
+                        answer.head = kept
+                        answer.chunks = sequence
+                        return answer
+                    }
+                }
+            }
+            .End { stream: next, total } => {
+                bloodflow.wire.ResponseStream.close(move next)
+                let progress: Transfer = Transfer {
+                    received: total, written: written, expected: expected,
+                }
+                if total == 0u64 {
+                    bloodflow.storage.StorageSink.abort(holding)
+                    let answer: DownloadResult = empty_body(plan, progress, sequence)
+                    answer.head = kept
+                    return answer
+                }
+                let promised: Option<u64> = expected
+                match promised {
+                    .Some(total_promised) => {
+                        if written != total_promised {
+                            bloodflow.storage.StorageSink.abort(holding)
+                            let answer: DownloadResult = stopped(
+                                plan,
+                                FetchError.LengthMismatch {
+                                    expected: total_promised, received: written,
+                                },
+                            )
+                            answer.progress = progress
+                            answer.head = kept
+                            answer.chunks = sequence
+                            return answer
+                        }
+                    }
+                    .None => (),
+                }
+                let done = bloodflow.storage.StorageSink.finalize(holding)
+                if !bloodflow.storage.StorageOutcome.is_success(done.outcome) {
+                    let answer: DownloadResult = stopped(
+                        plan,
+                        FetchError.StorageFinalize {
+                            outcome: bloodflow.storage.StorageOutcome.as_str(done.outcome),
+                            detail: carried(done.error),
+                        },
+                    )
+                    answer.progress = progress
+                    answer.head = kept
+                    answer.chunks = sequence
+                    answer.storage = .Some(done)
+                    return answer
+                }
+                let answer: DownloadResult = completed(plan, progress, sequence)
+                answer.head = kept
+                answer.storage = .Some(done)
+                return answer
+            }
+            .Failed { stream: next, error } => {
+                let received: u64 = bloodflow.wire.ResponseStream.received(next)
+                bloodflow.wire.ResponseStream.close(move next)
+                bloodflow.storage.StorageSink.abort(holding)
+                let answer: DownloadResult = stopped(plan, FetchError.from_protocol(error))
+                answer.progress = Transfer {
+                    received: received, written: written, expected: expected,
+                }
+                answer.head = kept
+                answer.chunks = sequence
+                return answer
+            }
+        }
+    }
+}
+
 /// The file name for `target` under `destination`: the request's own, or the URL's last segment.
 ///
 /// The precedence is `bloodflow.http.DownloadMetadata.preferred_filename`'s — a name the caller stated wins
@@ -382,12 +956,14 @@ fn chosen_filename(target: Target, destination: bloodflow.http.Destination)
     }
 }
 
-/// The refusal a status line earns: a redirect this phase does not follow, or a rejection.
+/// The refusal a status line earns when it is not followed: a redirect in the followed set with
+/// a `Location` is refused as one, and anything else — including a `3xx` outside the followed
+/// set, with or without a `Location` — is the rejection its status states.
 fn status_refusal(status: u16, reason: str, location: Option<str>) -> FetchError {
     match location {
         .None => FetchError.from_status(status, reason),
         .Some(target) => {
-            if status >= 300u16 && status < 400u16 {
+            if is_followed_redirect(status) {
                 FetchError.from_redirect(status, target)
             } else {
                 FetchError.from_status(status, reason)

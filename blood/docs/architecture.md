@@ -1,6 +1,6 @@
 # The BloodFlow workspace architecture
 
-Twenty-three packages, one dependency direction, and a script that fails when either stops being true.
+Twenty-five packages, one dependency direction, and a script that fails when either stops being true.
 This document is the map; `blood/docs/tools/check_architecture.py` is the enforcement, and
 `.github/workflows/blood-ci.yml` runs it on every push before the compiler is even downloaded.
 
@@ -31,12 +31,12 @@ graph is acyclic by construction — and the checker still walks it, because a t
 people edit.
 
 ```
-rank 5  programs and proofs   app        conformance   windowhost   plates    audit
-rank 4  application services  session    desktop
+rank 5  programs and proofs   app        conformance   windowhost   plates    shell     audit
+rank 4  application services  session    desktop       runtime
 rank 3  platform integration  download   disk          wire → net   net
 rank 2  composition           pipeline   raster
 rank 1  contracts             engine     http  transport  storage  render  window   config → core
-rank 0  leaves                core       ui
+rank 0  leaves                core       ui            platform
 ```
 
 The authoritative edge list is the table below; the sketch above is only the shape.
@@ -47,6 +47,7 @@ The same graph, package by package, with the edges that exist and no others
 | Rank | Package | Depends on | Capabilities |
 | --- | --- | --- | --- |
 | 0 | `bloodflow.core` | — | none |
+| 0 | `bloodflow.platform` | — | none |
 | 0 | `bloodflow.ui` | — | none |
 | 1 | `bloodflow.config` | core | none |
 | 1 | `bloodflow.engine` | core | none |
@@ -58,23 +59,24 @@ The same graph, package by package, with the edges that exist and no others
 | 2 | `bloodflow.pipeline` | core, http, transport, storage | none |
 | 2 | `bloodflow.raster` | render, ui | none |
 | 3 | `bloodflow.disk` | core, http, storage, transport | .Fs |
-| 3 | `bloodflow.download` | core, disk, http, net, storage, transport, wire | .Fs, .Net |
+| 3 | `bloodflow.download` | config, core, disk, engine, http, net, storage, transport, wire | .Clock, .Fs, .Net |
 | 3 | `bloodflow.net` | — | .Net |
 | 3 | `bloodflow.wire` | net | .Net |
-| 4 | `bloodflow.desktop` | disk, download, http, storage, ui, wire | .Fs, .Net |
+| 4 | `bloodflow.desktop` | disk, download, http, storage, ui, wire | .Clock, .Fs, .Net |
 | 4 | `bloodflow.runtime` | config, core | .Clock, .Stdio |
 | 4 | `bloodflow.session` | config, core, engine, runtime | .Clock, .Env, .Stdio |
-| 5 | `bloodflow.app` | config, session, runtime | .Clock, .Env, .Stdio |
+| 5 | `bloodflow.app` | config, session, runtime, desktop, disk, storage | .Clock, .Env, .Stdio, .Fs, .Net |
 | 5 | `bloodflow.audit` | — | .Clock, .Env, .Fs, .Net, .Scheduler |
-| 5 | `bloodflow.conformance` | config, engine, runtime, session | .Clock, .Env, .Stdio |
+| 5 | `bloodflow.conformance` | config, engine, runtime, session | .Clock, .Env, .Fs, .Net, .Stdio |
 | 5 | `bloodflow.plates` | raster, render, ui | .Fs, .Stdio |
+| 5 | `bloodflow.shell` | config, platform, ui, render, raster, window, desktop, download, disk, runtime, storage | .Clock, .Env, .Stdio, .Fs, .Net |
 | 5 | `bloodflow.windowhost` | window, ui | .Stdio |
 
 That table is generated: `python3 blood/docs/tools/check_architecture.py --table` prints it from
 the manifests, so it cannot drift from the packages it describes.
 
-Twenty-three members, 52 declared edges, four leaves (`core`, `ui`, `net`, `audit` — a package with no
-dependency and, for the last two, a capability instead) and four program roots. `bloodflow.config` sits
+Twenty-five members, 68 declared edges, five leaves (`core`, `ui`, `platform`, `net`, `audit` — a
+package with no dependency and, for the last three, a capability instead) and five program roots. `bloodflow.config` sits
 at rank 1 with a single edge to `core`: the segment ceiling it validates against is a domain fact
 (`MAX_CONNECTIONS`), and restating the number in the configuration package would be a second source of
 truth for it. The graph is
@@ -103,7 +105,7 @@ enforces that; a package can only reach another package through its declared `de
 | `bloodflow.net` | One linear TCP connection, its bytes and its failure vocabulary | `Connection`, `Endpoint`, `NetError` | 3 suites |
 | `bloodflow.wire` | A real HTTP/1.1 response: head parsing, four framings, bounded streaming body | `Head`, `ResponseStream`, `Framing` | 2 suites |
 | `bloodflow.disk` | Real files: the path rule, staging, `fsync`, publish-by-rename | `Storage`, `staging_name`, path helpers | 3 suites |
-| `bloodflow.download` | HTTP download orchestration: the URL rule, the GET, ranges, resume, the error vocabulary, the exchange | `begin`, `finish`, `begin_resume`, `finish_resume`, `Target`, `user_agent`, `DownloadError` | 5 suites |
+| `bloodflow.download` | HTTP download orchestration: the URL rule, the GET, ranges, resume, the error vocabulary, the exchange, and the HTTP `DownloadEngine` provider with its retry executor | `begin`, `finish`, `begin_resume`, `finish_resume`, `Target`, `user_agent`, `DownloadError`, `DownloadEngine.Http`, `HttpSettings`, `run_with_retries` | 8 suites |
 | `bloodflow.runtime` | Events, the bounded bus, shutdown coordination, the log sink | `Event`, `EventKind`, `Bus`, `Emit`, `ShutdownCoordinator`, `Stderr`, `now_ms` | 3 suites |
 | `bloodflow.session` | The application session: phases, provider wiring, the event log, exit codes and diagnostics, the deterministic walkthrough | `Session`, `Phase`, `StartupError`, `begin_stop`, `stop`, `stop_with_engine`, `run_conformance` | 2 suites |
 | `bloodflow.desktop` | The application layer without a window: the queue in front of the real engine, settings, shortcuts, interaction, notices, a loopback test listener | `Controller`, `Settings`, `Shortcut`, `Interaction`, `Notice` | 2 suites |
@@ -200,7 +202,7 @@ bloodflow.app.main
 
 ## 7. Test architecture
 
-- **In-package suites.** 76 `*_tests.blood` files, 993 cases, one suite per file, next to the code it
+- **In-package suites.** 82 `*_tests.blood` files, 1119 cases, one suite per file, next to the code it
   tests. They compile only in a test build and use `test_caps` for the host services a fixture needs.
 - **No network in a unit test.** The only packages that touch a socket in a test are `net`, `wire`,
   `download`, `desktop` and `audit`, and each one starts a loopback server on `127.0.0.1` and talks to

@@ -14,9 +14,12 @@ namespace bloodflow.transport;
 /// | `500`–`599` | `.ServerError` — the server failed |
 /// | everything else | `.Unexpected` — `1xx`, `3xx`, other `2xx`, any code outside `100..=599` |
 ///
-/// `3xx` is `.Unexpected` because this workspace implements no redirect: following one is a capability
-/// later phases may add, and pretending a redirect is a download would hide that. `201`, `202` and the
-/// rest of the `2xx` family are `.Unexpected` for the same reason — they are answers about a request
+/// `3xx` stays `.Unexpected` here because this layer classifies a bare response, not an
+/// exchange: the download exchange itself follows http-to-http redirects (`301`, `302`, `303`,
+/// `307`, `308`, at most five hops) before this classification is ever consulted, so a `3xx`
+/// that reaches this table is one the exchange refused to follow — a loop, a sixth hop, an
+/// `https` target, or a status outside the followed set. `201`, `202` and the rest of the
+/// `2xx` family are `.Unexpected` for the same reason — they are answers about a request
 /// that created or accepted something, not bodies a download manager receives.
 @derive(std.Eq, Copy, Show)
 pub enum ResponseKind {

@@ -102,6 +102,44 @@ test "settings are persisted through the disk member and read back from the file
     }
 }
 
+test "settings are loaded when present, and defaulted when they are not" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let path: str = std.path.join(std.sys.temp_dir(), "bloodflow-desktop-settings-load.txt")
+        bloodflow.disk.remove_quiet(path.clone())
+        let missing: Settings = Settings.load_if_present(path.clone(), standard())
+        assert missing.directory == "/tmp/bloodflow-downloads"
+        assert missing.max_concurrent == 3u64
+        let saved: Settings = Settings {
+            directory: "/tmp/bloodflow-library",
+            max_concurrent: 5u64,
+            theme: bloodflow.ui.Preference.Dark,
+            notifications: false,
+            conflict: Conflict.Replace,
+            shutdown: ShutdownPolicy.DiscardPartials,
+        }
+        let stored: bool = try {
+            Settings.save(saved, path.clone())?
+            true
+        } catch {
+            err => {
+                let detail: str = bloodflow.disk.DiskError.text(err)
+                assert detail.len > 0u64
+                false
+            }
+        }
+        assert stored
+        let loaded: Settings = Settings.load_if_present(path.clone(), standard())
+        assert loaded.directory == "/tmp/bloodflow-library"
+        assert loaded.max_concurrent == 5u64
+        assert loaded.theme is bloodflow.ui.Preference.Dark
+        assert !loaded.notifications
+        assert loaded.conflict is Conflict.Replace
+        assert loaded.shutdown is ShutdownPolicy.DiscardPartials
+        bloodflow.disk.remove_quiet(path.clone())
+        bloodflow.disk.remove_quiet(staging_of(path.clone()))
+    }
+}
+
 test "no shortcut collides with another, or with the desktop's own, on any platform" {
     let platforms: Vec<Platform> = Vec.new()
     platforms.push(Platform.Linux)
@@ -184,7 +222,7 @@ test "a burst of notices is one notice, and a quiet person hears nothing" {
 
 test "a download is refused before it is queued when it cannot be started" {
     let c: Controller = Controller.open(standard())
-    let https: Added = Controller.add(c, "https://example.org/file.zip")
+    let https: Added = Controller.add(c, "https://example.org/file.zip", 1000u64)
     match https {
         .Queued { .. } => assert false,
         .Refused { reason } => assert reason.len > 0u64,
@@ -197,7 +235,7 @@ test "a download is refused before it is queued when it cannot be started" {
         conflict: Conflict.Refuse,
         shutdown: ShutdownPolicy.KeepPartials,
     }
-    let bare: Added = Controller.add(Controller.open(empty), "http://example.org/a.bin")
+    let bare: Added = Controller.add(Controller.open(empty), "http://example.org/a.bin", 1000u64)
     match bare {
         .Queued { .. } => assert false,
         .Refused { reason } => assert reason.len > 0u64,
@@ -213,7 +251,7 @@ test "a queued download is held to the concurrency limit and its position is kno
         conflict: Conflict.Refuse,
         shutdown: ShutdownPolicy.KeepPartials,
     })
-    let first: Added = Controller.add(c, "http://example.org/one.bin")
+    let first: Added = Controller.add(c, "http://example.org/one.bin", 1000u64)
     let after_first: Controller = match first {
         .Queued { id, controller } => {
             assert id == 1u64
@@ -221,7 +259,7 @@ test "a queued download is held to the concurrency limit and its position is kno
         }
         .Refused { .. } => Controller.open(standard()),
     }
-    let second: Added = Controller.add(after_first, "http://example.org/two.bin")
+    let second: Added = Controller.add(after_first, "http://example.org/two.bin", 2000u64)
     let after_second: Controller = match second {
         .Queued { controller, .. } => controller,
         .Refused { .. } => Controller.open(standard()),
@@ -235,7 +273,7 @@ test "a queued download is held to the concurrency limit and its position is kno
 
 test "pausing, resuming, removing and clearing change exactly one thing each" {
     let c: Controller = Controller.open(standard())
-    let loaded: Controller = match Controller.add(c, "http://example.org/a.bin") {
+    let loaded: Controller = match Controller.add(c, "http://example.org/a.bin", 1000u64) {
         .Queued { controller, .. } => controller,
         .Refused { .. } => Controller.open(standard()),
     }
@@ -256,7 +294,7 @@ test "pausing, resuming, removing and clearing change exactly one thing each" {
 
 test "closing the application stops what is running and keeps what it stored" {
     let c: Controller = Controller.open(standard())
-    let loaded: Controller = match Controller.add(c, "http://example.org/a.bin") {
+    let loaded: Controller = match Controller.add(c, "http://example.org/a.bin", 1000u64) {
         .Queued { controller, .. } => controller,
         .Refused { .. } => Controller.open(standard()),
     }

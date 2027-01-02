@@ -98,6 +98,14 @@ pub struct Screen {
     pub details: bool,
     /// Whether the add-download dialog is in front of the window.
     pub dialog: bool,
+    /// The URL typed into the add-download dialog, while it is open.
+    pub dialog_url: str,
+    /// Why the last add was refused, while the dialog is open: the engine's own sentence, so a
+    /// refused URL is explained rather than silently ignored.
+    pub dialog_error: Option<str>,
+    /// The completed download awaiting delete confirmation, while the dialog is asking about it:
+    /// a published file is only deleted after the person confirms, in the dialog flow.
+    pub confirm_delete: Option<u64>,
     /// Whether the context menu is open.
     pub menu: bool,
     /// The theme preference the theme was resolved from.
@@ -126,13 +134,27 @@ pub struct Screen {
 /// window. The theme resolves from the settings' preference against a light desktop — the shell
 /// has no desktop query, so `System` means light until one exists.
 pub fn Screen.open(settings: bloodflow.desktop.Settings, width: u64, height: u64) -> Option<Screen> {
+    Screen.open_recovered(settings, width, height, Vec.new())
+}
+
+/// A screen over the recovered queue, at `width` by `height`, under `settings`.
+///
+/// `entries` are the downloads a previous run left behind, restored by
+/// [[bloodflow.desktop.QueueFile.recover]]: paused, never started, keeping their identifiers,
+/// order and timestamps. `None` when the renderer refuses the size, as in [[Screen.open]].
+pub fn Screen.open_recovered(
+    settings: bloodflow.desktop.Settings,
+    width: u64,
+    height: u64,
+    move entries: Vec<bloodflow.desktop.Entry>,
+) -> Option<Screen> {
     let preference: bloodflow.ui.Preference = settings.theme
     let theme: bloodflow.ui.Theme = theme_of(preference)
     match bloodflow.render.Renderer.init(bloodflow.render.Backend.Reference, width, height, 1000u64) {
         .None => .None,
         .Some(renderer) => {
             let controller: bloodflow.desktop.Controller =
-                bloodflow.desktop.Controller.open(settings)
+                bloodflow.desktop.Controller.restore(settings, entries)
             let counts: bloodflow.ui.Counts = bloodflow.desktop.Controller.counts(controller)
             .Some(Screen {
                 controller: controller,
@@ -141,6 +163,9 @@ pub fn Screen.open(settings: bloodflow.desktop.Settings, width: u64, height: u64
                 selected: .None,
                 details: false,
                 dialog: false,
+                dialog_url: "",
+                dialog_error: .None,
+                confirm_delete: .None,
                 menu: false,
                 preference: preference,
                 theme: theme,
@@ -168,8 +193,10 @@ pub fn theme_of(p: bloodflow.ui.Preference) -> bloodflow.ui.Theme {
 ///
 /// The name is the file name the entry carries, the source is the host its URL names, the size is
 /// the length the entry expects, and the speed is `None` — the controller does not measure speed,
-/// and a row that invents one is the fabrication `bloodflow.ui.Row` was written to prevent. An
-/// entry whose URL no longer parses keeps the URL as its source rather than disappearing.
+/// and a row that invents one is the fabrication `bloodflow.ui.Row` was written to prevent. Live
+/// speed and bytes are overlaid by [[Screen.view]], which holds the pump's live handle; this
+/// function is the stored truth the rest of the screen reasons about. An entry whose URL no
+/// longer parses keeps the URL as its source rather than disappearing.
 pub fn Screen.rows(s: Screen) -> Vec<bloodflow.ui.Row> {
     let rows: Vec<bloodflow.ui.Row> = Vec.new()
     for i in 0..s.controller.entries.len() {
@@ -243,12 +270,42 @@ priv fn copy_row(r: bloodflow.ui.Row) -> bloodflow.ui.Row {
     }
 }
 
+/// `r` with the live report `p` overlaid: the bytes stored so far, the length the response
+/// promised, and the rate the sampler measured — a rate of zero is no measurement, not a speed,
+/// so it stays `None`. The estimate the row shows is that rate's, through
+/// [[bloodflow.ui.Row.eta_seconds]].
+priv fn with_live(r: bloodflow.ui.Row, p: bloodflow.download.ChunkProgress) -> bloodflow.ui.Row {
+    bloodflow.ui.Row {
+        id: r.id,
+        name: r.name.clone(),
+        source: r.source.clone(),
+        size: p.expected,
+        status: r.status,
+        written: p.written,
+        speed: if p.rate_bps == 0u64 { .None } else { .Some(p.rate_bps) },
+        order: r.order,
+    }
+}
+
 /// The frame this screen asks for: the layout, the screen state, the shown rows, and the
 /// interaction state the emitters paint from.
-pub fn Screen.view(s: Screen) -> bloodflow.render.View {
+///
+/// `live` is the pump's live handle: a row whose transfer is running shows the report the
+/// transfer last made — the bytes stored so far, the length the response promised, and the rate
+/// the sampler measured, with the estimate that rate gives through
+/// [[bloodflow.ui.Row.eta_seconds]] — and a row with no live report shows the stored bytes, as
+/// before. Only measured values are shown: a rate of zero is no measurement, not a speed.
+pub fn Screen.view(s: Screen, live: bloodflow.desktop.PumpLive) -> bloodflow.render.View {
     let layout: bloodflow.ui.Layout = bloodflow.ui.Layout.of(s.width, s.height)
     let counts: bloodflow.ui.Counts = bloodflow.desktop.Controller.counts(s.controller)
-    let shown: Vec<bloodflow.ui.Row> = Screen.shown(s)
+    let stored: Vec<bloodflow.ui.Row> = Screen.shown(s)
+    let shown: Vec<bloodflow.ui.Row> = Vec.new()
+    for i in 0..stored.len() {
+        match bloodflow.desktop.PumpLive.progress(live, stored[i].id) {
+            .Some(report) => shown.push(with_live(stored[i], report)),
+            .None => shown.push(copy_row(stored[i])),
+        }
+    }
     let total: u64 = bloodflow.ui.Counts.total(counts)
     bloodflow.render.View {
         layout: layout,
@@ -294,9 +351,9 @@ priv fn action_control(s: Screen) -> bloodflow.render.Control {
 }
 
 /// The paint list this screen asks for, from the view.
-pub fn Screen.view_paints(s: Screen) -> Vec<bloodflow.render.Paint> {
+pub fn Screen.view_paints(s: Screen, live: bloodflow.desktop.PumpLive) -> Vec<bloodflow.render.Paint> {
     let paints: Vec<bloodflow.render.Paint> = Vec.new()
-    bloodflow.render.window(mut paints, Screen.view(s))
+    bloodflow.render.window(mut paints, Screen.view(s, live))
     paints
 }
 
@@ -401,26 +458,30 @@ pub fn Screen.hover(mut s: Screen, x: u64, y: u64) {
 /// A click at `x`, `y` with X11 `button` (1 left, 3 right).
 ///
 /// A click is press and release in one, because the platform delivers no release: it activates.
-/// While the dialog is open, only the dialog answers — the primary does nothing while the input
-/// is empty, the secondary closes it, and a click outside the card closes it. While the menu is
-/// open, any click only closes it: its items are not bound to commands yet. Otherwise a left click
-/// selects a sidebar section or a row, focuses the search field, or opens the dialog; a right click
-/// on a row selects it and opens the menu. A click on nothing clears the focus and leaves the
-/// selection where it was.
-pub fn Screen.click(mut s: Screen, x: u64, y: u64, button: u64) {
+/// While the dialog is open, only the dialog answers — the primary submits what the dialog is
+/// asking: an add, which queues the typed URL or stays open with the engine's refusal, or a
+/// delete confirmation, which deletes the published file and removes the row; the secondary
+/// closes it, and a click outside the card closes it. While the menu is open, any click only
+/// closes it: its items are not bound to commands yet. Otherwise a left click selects a sidebar
+/// section or a row, focuses the search field, or opens the dialog; a right click on a row
+/// selects it and opens the menu. A click on nothing clears the focus and leaves the selection
+/// where it was.
+///
+/// `at_ms` stamps a download the dialog adds, because the queue carries no clock of its own.
+pub fn Screen.click(mut s: Screen, x: u64, y: u64, button: u64, at_ms: u64)
+    needs { std.sys.Fs } {
     let layout: bloodflow.ui.Layout = bloodflow.ui.Layout.of(s.width, s.height)
     if s.dialog {
         if bloodflow.render.Area.contains(bloodflow.render.dialog_secondary_area(layout), x, y) {
-            s.dialog = false
-            s.focus = .None
+            Screen.close_dialog(mut s)
             return
         }
         if bloodflow.render.Area.contains(bloodflow.render.dialog_primary_area(layout), x, y) {
+            Screen.submit_dialog(mut s, at_ms)
             return
         }
         if !bloodflow.render.Area.contains(bloodflow.render.dialog_card_area(layout), x, y) {
-            s.dialog = false
-            s.focus = .None
+            Screen.close_dialog(mut s)
         }
         return
     }
@@ -476,16 +537,72 @@ pub fn Screen.click(mut s: Screen, x: u64, y: u64, button: u64) {
     s.focus = .None
 }
 
+/// Closes the dialog, dropping the refusal and the pending delete with it.
+///
+/// The typed URL is kept: closing a dialog is not abandoning what was typed into it, and
+/// reopening it finds the URL where it was left. A delete confirmation does not survive a
+/// close — cancelling the question is answering it no.
+priv fn Screen.close_dialog(mut s: Screen) {
+    s.dialog = false
+    s.dialog_error = .None
+    s.confirm_delete = .None
+    s.focus = .None
+}
+
+/// The dialog's primary button: what the dialog is asking, answered.
+///
+/// A delete confirmation deletes the published file and removes the row, and only after the
+/// person asked for it here: this is the one place a published file is deleted from. An add
+/// queues the typed URL, or stays open with the engine's own refusal when the URL cannot be
+/// queued — an https link, a link that names no file, a missing folder — so the reason is the
+/// refusal, not a guess. An empty input does nothing, as before: there is nothing to submit.
+priv fn Screen.submit_dialog(mut s: Screen, at_ms: u64) needs { std.sys.Fs } {
+    match s.confirm_delete {
+        .Some(id) => {
+            s.controller = bloodflow.desktop.Controller.delete_downloaded(s.controller, id)
+            Screen.close_dialog(mut s)
+            Screen.clear_selection_if_gone(mut s)
+            Screen.refresh_counts(mut s)
+        },
+        .None => {
+            if s.dialog_url.len == 0u64 {
+                return
+            }
+            match bloodflow.desktop.Controller.add(s.controller, s.dialog_url, at_ms) {
+                .Queued { id, controller } => {
+                    s.controller = controller
+                    s.dialog_url = ""
+                    s.dialog_error = .None
+                    s.dialog = false
+                    s.focus = .List
+                    s.selected = .Some(id)
+                    s.details = true
+                    Screen.refresh_counts(mut s)
+                },
+                .Refused { reason } => {
+                    s.dialog_error = .Some(reason)
+                },
+            }
+        },
+    }
+}
+
 /// A key went down, with the modifiers the platform reported and the key's own text.
 ///
 /// The window's focus gate decides first: a key that arrived while the window does not hold the
 /// focus is dropped with its reason, and the screen does not change. Tab and Shift+Tab move the
 /// focus; every other key is either typing — when focus sits in the search field, single
-/// characters append to the query, BackSpace deletes one, and Escape clears it and blurs — or a
-/// shortcut, looked up in the desktop's map for Linux. Typing takes precedence over shortcuts
-/// while the search field holds focus, so Delete still removes a download only when the user is
-/// not typing in it.
-pub fn Screen.key(mut s: Screen, primary: bool, shift: bool, key: str) -> bloodflow.window.Intent {
+/// characters append to the query, BackSpace deletes one, and Escape clears it and blurs; when
+/// focus sits in the dialog, typing edits the URL it will add, Enter submits it and Escape
+/// closes it — or a shortcut, looked up in the desktop's map for Linux. Typing takes precedence
+/// over shortcuts while the search field or the dialog holds focus, so Delete still removes a
+/// download only when the user is not typing in one.
+///
+/// `at_ms` stamps a download the dialog adds, or one the pump completes. `live` is the pump's
+/// live handle: a Start drives the queue through the pump under it, and a Pause or Cancel on a
+/// running download asks the transfer to stop through it.
+pub fn Screen.key(mut s: Screen, primary: bool, shift: bool, key: str, at_ms: u64, live: bloodflow.desktop.PumpLive) -> bloodflow.window.Intent
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, bloodflow.storage.StorageSink } {
     let event: bloodflow.window.Event = bloodflow.window.Event.Key {
         primary: primary,
         shift: shift,
@@ -508,7 +625,7 @@ pub fn Screen.key(mut s: Screen, primary: bool, shift: bool, key: str) -> bloodf
             }
         },
         .Key { primary: held, shift: shifted, key: name } => {
-            Screen.dispatch_key(mut s, held, shifted, name)
+            Screen.dispatch_key(mut s, held, shifted, name, at_ms, live)
         },
         _ => {},
     }
@@ -516,7 +633,35 @@ pub fn Screen.key(mut s: Screen, primary: bool, shift: bool, key: str) -> bloodf
 }
 
 /// A translated key, after the focus gate and Tab have had their say.
-priv fn Screen.dispatch_key(mut s: Screen, primary: bool, shift: bool, key: str) {
+priv fn Screen.dispatch_key(mut s: Screen, primary: bool, shift: bool, key: str, at_ms: u64, live: bloodflow.desktop.PumpLive)
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, bloodflow.storage.StorageSink } {
+    if s.focus is .Dialog {
+        if key == "Escape" {
+            Screen.close_dialog(mut s)
+            return
+        }
+        if key == "Enter" {
+            Screen.submit_dialog(mut s, at_ms)
+            return
+        }
+        if s.confirm_delete is .Some {
+            return
+        }
+        if key == "BackSpace" {
+            let text: str = s.dialog_url.clone()
+            if text.len > 0u64 {
+                s.dialog_url = text[0u64..text.len - 1u64].clone()
+                s.dialog_error = .None
+            }
+            return
+        }
+        if key.len == 1u64 {
+            let text: str = s.dialog_url.clone()
+            s.dialog_url = "${text}${key}"
+            s.dialog_error = .None
+        }
+        return
+    }
     if s.focus is .Search {
         if key == "Escape" {
             s.query = bloodflow.ui.Query.searching(s.query, "")
@@ -543,7 +688,7 @@ priv fn Screen.dispatch_key(mut s: Screen, primary: bool, shift: bool, key: str)
     while i < all.len() {
         if bloodflow.desktop.Shortcut.same(pressed,
             bloodflow.desktop.Command.shortcut(all[i], bloodflow.desktop.Platform.Linux)) {
-            Screen.apply_command(mut s, all[i])
+            Screen.apply_command(mut s, all[i], at_ms, live)
             return
         }
         i = i + 1u64
@@ -552,12 +697,21 @@ priv fn Screen.dispatch_key(mut s: Screen, primary: bool, shift: bool, key: str)
 
 /// The command `c`, against the selected download where it has one.
 ///
-/// Start resumes a paused or failed download, which is a pure queue move; starting a queued one
-/// needs the download engine, and the shell does not own one yet, so it is refused rather than
-/// faked. Cancel needs the filesystem capability to discard staging files, which the shell does
-/// not hold, so it is refused the same way. Open needs a platform file-open that does not exist
-/// here. Everything else acts on the queue, and the badges are refreshed after any change.
-priv fn Screen.apply_command(mut s: Screen, c: bloodflow.desktop.Command) {
+/// Start drives the queue through the pump: a queued download is started and finished by the
+/// engine, in queue order, under `max_concurrent` — which is why starting is a blocking step
+/// that returns when the transfer answers, not a state the row is left in. A paused or failed
+/// download is resumed first, which is a pure queue move, and the pump is what starts it
+/// afterwards. Pause holds a queued download, and asks a running one to stop and checkpoint
+/// through the live handle, so the row settles as paused with its partial kept. Cancel removes
+/// the row and, under the shutdown policy, its staging file and recovery record — never a
+/// published file — and for a running download it asks the transfer to stop through the live
+/// handle, so the pump settles the row and applies the policy once the transfer has stopped.
+/// Remove takes a row out of the list, and asks first when the row is a finished download,
+/// because that is the delete that removes the file. Open needs a platform file-open that does
+/// not exist here, so it stays a no-op rather than a fake. Everything else acts on the queue,
+/// and the badges are refreshed after any change.
+priv fn Screen.apply_command(mut s: Screen, c: bloodflow.desktop.Command, at_ms: u64, live: bloodflow.desktop.PumpLive)
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, bloodflow.storage.StorageSink } {
     match c {
         .Add => {
             s.dialog = true
@@ -577,6 +731,31 @@ priv fn Screen.apply_command(mut s: Screen, c: bloodflow.desktop.Command) {
                             if entry.status is .Paused || entry.status is .Failed {
                                 s.controller =
                                     bloodflow.desktop.Controller.resume(s.controller, id)
+                            } else if entry.status is .Queued {
+                                let report: bloodflow.desktop.PumpReport =
+                                    bloodflow.desktop.Pump.run(s.controller, at_ms, live)
+                                s.controller = report.controller
+                            }
+                        },
+                        .None => {},
+                    }
+                },
+                .None => {
+                    let report: bloodflow.desktop.PumpReport =
+                        bloodflow.desktop.Pump.run(s.controller, at_ms, live)
+                    s.controller = report.controller
+                },
+            }
+        },
+        .Pause => {
+            match s.selected {
+                .Some(id) => {
+                    match bloodflow.desktop.Controller.entry(s.controller, id) {
+                        .Some(entry) => {
+                            if entry.status is .Downloading {
+                                bloodflow.desktop.PumpLive.request_pause(live, id)
+                            } else if entry.status is .Queued {
+                                s.controller = bloodflow.desktop.Controller.pause(s.controller, id)
                             }
                         },
                         .None => {},
@@ -585,15 +764,34 @@ priv fn Screen.apply_command(mut s: Screen, c: bloodflow.desktop.Command) {
                 .None => {},
             }
         },
-        .Pause => {
+        .Cancel => {
             match s.selected {
                 .Some(id) => {
-                    s.controller = bloodflow.desktop.Controller.pause(s.controller, id)
+                    match bloodflow.desktop.Controller.entry(s.controller, id) {
+                        .Some(entry) => {
+                            if entry.status is .Downloading {
+                                // The transfer stops at the next window and the pump settles
+                                // the row and the partial; the row goes from this screen now,
+                                // as the person asked.
+                                bloodflow.desktop.PumpLive.request_cancel(live, id)
+                                s.controller =
+                                    bloodflow.desktop.Controller.remove(s.controller, id)
+                            } else {
+                                let policy: bloodflow.desktop.ShutdownPolicy =
+                                    s.controller.settings.shutdown
+                                s.controller = bloodflow.desktop.Controller.cancel(
+                                    s.controller, id, policy,
+                                ).controller
+                            }
+                        },
+                        .None => {},
+                    }
+                    s.selected = .None
+                    s.details = false
                 },
                 .None => {},
             }
         },
-        .Cancel => {},
         .Retry => {
             match s.selected {
                 .Some(id) => {
@@ -613,9 +811,21 @@ priv fn Screen.apply_command(mut s: Screen, c: bloodflow.desktop.Command) {
         .Remove => {
             match s.selected {
                 .Some(id) => {
-                    s.controller = bloodflow.desktop.Controller.remove(s.controller, id)
-                    s.selected = .None
-                    s.details = false
+                    match bloodflow.desktop.Controller.entry(s.controller, id) {
+                        .Some(entry) => {
+                            if entry.status is .Completed {
+                                s.confirm_delete = .Some(id)
+                                s.dialog = true
+                                s.focus = .Dialog
+                            } else {
+                                s.controller =
+                                    bloodflow.desktop.Controller.remove(s.controller, id)
+                                s.selected = .None
+                                s.details = false
+                            }
+                        },
+                        .None => {},
+                    }
                 },
                 .None => {},
             }

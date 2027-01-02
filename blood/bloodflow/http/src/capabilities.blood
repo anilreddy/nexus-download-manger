@@ -58,6 +58,21 @@ pub fn HttpCapabilities.declared() -> HttpCapabilities {
     HttpCapabilities { provider_id: "bloodflow.http", provider_version: "phase-2.1" }
 }
 
+/// The Phase 2 declaration, for the HTTP provider that now transports bytes: plain HTTP,
+/// resume and range requests are verified by the download layer's loopback tests, and HTTPS
+/// stays declared — there is no TLS anywhere in this build, so it must never be claimed.
+pub fn HttpCapabilities.verified() -> HttpCapabilities {
+    HttpCapabilities {
+        provider_id: "bloodflow.http",
+        provider_version: "phase-2",
+        http: .Verified,
+        https: .Declared,
+        resume: .Verified,
+        range_requests: .Verified,
+        max_concurrent_downloads: MAX_CONCURRENT_DOWNLOADS,
+    }
+}
+
 /// The level declared for `p`.
 ///
 /// BitTorrent is not this provider's business and is always `Unsupported`, so selecting an engine

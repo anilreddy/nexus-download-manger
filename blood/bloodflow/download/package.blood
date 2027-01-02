@@ -40,18 +40,29 @@
 ///   primitives with the file's size checked after each append, and publishes only when the length the
 ///   server promised is the length on disk.
 ///
-/// What is deliberately **not** here: no TLS, no HTTPS, no redirect following, no retry, no scheduling,
+/// The HTTP `DownloadEngine` provider and its retry executor live here too, not in the contract
+/// package: the contract is rank 1 and pure, and a provider that dials, writes files and reads a
+/// clock belongs at this rank. `DownloadEngine.Http` runs one transfer synchronously through the
+/// resumable exchange above, with the timeouts and retry budget of `HttpSettings`, reporting
+/// progress per stored window from a real clock; `run_with_retries` re-runs a failed attempt inside
+/// that budget with a doubling backoff, and never retries a transfer the caller stopped. The
+/// provider refuses `https` at `create`: there is no TLS in this build, so an `https` source never
+/// reaches the exchange.
+///
+/// What is deliberately **not** here: no TLS, no HTTPS, no redirect following, no scheduling,
 /// no concurrent or segmented download, no UI, no database, and no checksum claimed that was not
 /// computed. A `200` answer to a range request is a restart from byte zero rather than a splice, a `416`
 /// keeps the partial instead of destroying it, and a body that arrives empty cannot be finalized through
 /// the storage contract — each is stated in the phase report rather than papered over.
 Package {
     name: "bloodflow.download"
-    caps: [.Fs, .Net]
-    test_caps: [.Env, .Fs, .Net]
+    caps: [.Clock, .Fs, .Net]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Scheduler]
     deps: [
+        Dep { name: "bloodflow.config", caps: [] },
         Dep { name: "bloodflow.core", caps: [] },
         Dep { name: "bloodflow.disk", caps: [.Fs] },
+        Dep { name: "bloodflow.engine", caps: [] },
         Dep { name: "bloodflow.http", caps: [] },
         Dep { name: "bloodflow.net", caps: [.Net] },
         Dep { name: "bloodflow.storage", caps: [] },

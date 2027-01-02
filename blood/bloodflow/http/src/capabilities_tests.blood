@@ -106,6 +106,39 @@ test "an identity-less declaration is refused" {
     assert issues[0u64].message == "provider identity must not be empty"
 }
 
+test "the Phase 2 verified declaration claims HTTP, recovery and ranges, never HTTPS" {
+    let verified = HttpCapabilities.verified()
+    assert verified.provider_id == "bloodflow.http"
+    assert verified.provider_version == "phase-2"
+    assert verified.http is .Verified
+    assert verified.https is .Declared
+    assert verified.resume is .Verified
+    assert verified.range_requests is .Verified
+    assert verified.max_concurrent_downloads == MAX_CONCURRENT_DOWNLOADS
+    assert HttpCapabilities.issues(verified).is_empty()
+    assert verified.supports_protocol(.Http) is .Verified
+    assert verified.supports_protocol(.Https) is .Declared
+    assert verified.supports_protocol(.BitTorrent) is .Unsupported
+
+    // The provider information a caller sees: HTTP, durable recovery and segmented
+    // transfer are claimed; HTTPS is not, because there is no TLS in this build.
+    let info = verified.provider_info()
+    assert info.provider_id == "bloodflow.http"
+    assert info.provider_version == "phase-2"
+    assert info.capabilities.http
+    assert !info.capabilities.https
+    assert info.capabilities.durable_recovery
+    assert info.capabilities.segmented_transfer
+    assert !info.capabilities.production_tls
+    // HTTP-only is production-ready by the contract's definition; HTTPS would need
+    // an approved TLS implementation, which this build does not have.
+    assert info.capabilities.is_production_ready()
+    assert info.capabilities.max_concurrent_tasks is .Some(5u64)
+    assert info.is_compatible()
+    assert HttpCapabilities.describe(verified)
+        == "bloodflow.http/phase-2 http=verified https=declared resume=verified range=verified max_concurrent=5"
+}
+
 test "a verified capability becomes a claimed one, and only then" {
     let base = HttpCapabilities.declared()
     let verified = HttpCapabilities {

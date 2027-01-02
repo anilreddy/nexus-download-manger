@@ -1,0 +1,250 @@
+/// The retry executor, driven by canned attempts: no network, no filesystem, no waiting.
+namespace bloodflow.download;
+
+/// A failed attempt that a network error stopped, with nothing stored.
+priv fn rt_failed() -> DownloadResult {
+    DownloadResult {
+        outcome: .ConnectFailed,
+        code: "connect_failed",
+        message: "connect_failed: the peer was gone before the request was written",
+        url: "http://127.0.0.1:9/x.bin",
+        directory: "/tmp",
+        progress: Transfer {
+            received: 0u64, written: 0u64, expected: .None,
+        },
+        error: .Some(bloodflow.core.EngineError.new(.Network, "dial failed")),
+    }
+}
+
+/// A failed attempt the caller stopped, which no policy may retry.
+priv fn rt_cancelled() -> DownloadResult {
+    DownloadResult {
+        outcome: .Cancelled,
+        code: "cancelled",
+        message: "cancelled: the transfer was cancelled while the body was arriving",
+        url: "http://127.0.0.1:9/x.bin",
+        directory: "/tmp",
+        progress: Transfer {
+            received: 0u64, written: 0u64, expected: .None,
+        },
+        error: .Some(bloodflow.core.EngineError {
+            code: .Shutdown,
+            message: "cancelled: the transfer was cancelled while the body was arriving",
+            retryable: false,
+        }),
+    }
+}
+
+/// A failed attempt that refuses HTTPS: not retryable, and no retry would change that.
+priv fn rt_tls_refused() -> DownloadResult {
+    DownloadResult {
+        outcome: .TlsUnavailable,
+        code: "tls_unavailable",
+        message: "tls_unavailable: no verified TLS stack exists at 0.0.30",
+        url: "https://127.0.0.1:9/x.bin",
+        directory: "/tmp",
+        progress: Transfer {
+            received: 0u64, written: 0u64, expected: .None,
+        },
+        error: .Some(bloodflow.core.EngineError.new(.Tls, "no verified TLS stack exists")),
+    }
+}
+
+/// A failed attempt that carries no error at all, so nothing says whether a retry could help.
+priv fn rt_silent() -> DownloadResult {
+    DownloadResult {
+        outcome: .ResponseFailed,
+        code: "response_failed",
+        message: "response_failed: the response was not a response this phase could read",
+        url: "http://127.0.0.1:9/x.bin",
+        directory: "/tmp",
+        progress: Transfer {
+            received: 0u64, written: 0u64, expected: .None,
+        },
+    }
+}
+
+/// A completed attempt that stored `written` bytes.
+priv fn rt_completed(written: u64) -> DownloadResult {
+    DownloadResult {
+        outcome: .Completed,
+        code: "completed",
+        message: "stored ${written} bytes in x.bin",
+        url: "http://127.0.0.1:9/x.bin",
+        directory: "/tmp",
+        filename: .Some("x.bin"),
+        progress: Transfer {
+            received: written, written: written, expected: .Some(written),
+        },
+    }
+}
+
+/// The metadata a retry run decides on: a task that asked for an HTTP file.
+priv fn rt_metadata() -> bloodflow.http.DownloadMetadata {
+    bloodflow.http.DownloadMetadata {
+        task_id: bloodflow.core.TaskId.from_uuid(std.Uuid.v7_from(1u64, 0u64, 1u64)),
+        display_name: "x.bin",
+        request: bloodflow.http.HttpRequest {
+            protocol: .Http,
+            source_uri: "http://127.0.0.1:9/x.bin",
+            destination: bloodflow.http.Destination {
+                directory: "/tmp",
+                filename: .None,
+            },
+        },
+    }
+}
+
+/// How many times the attempt ran, behind a lock the attempt closure closes over.
+priv fn rt_counter() -> std.sync.Mutex<u64> {
+    std.sync.Mutex.new<u64>(0u64)
+}
+
+/// The attempt count so far.
+priv fn rt_counted(counter: std.sync.Mutex<u64>) -> u64 {
+    std.sync.Mutex.with<u64, u64>(counter, |mut n: u64| -> u64 { n })
+}
+
+test "the backoff doubles per retry and saturates instead of wrapping" {
+    assert backoff_ms(500u64, 1u64) == 500u64
+    assert backoff_ms(500u64, 2u64) == 1_000u64
+    assert backoff_ms(500u64, 3u64) == 2_000u64
+    assert backoff_ms(500u64, 4u64) == 4_000u64
+    assert backoff_ms(0u64, 5u64) == 0u64
+    assert backoff_ms(std.u64.MAX, 2u64) == std.u64.MAX
+    assert backoff_ms(std.u64.MAX - 1u64, 3u64) == std.u64.MAX
+}
+
+test "a policy with no budget runs the attempt once and stops" {
+    provide { std.sys.Clock.Fixed } {
+        let calls: std.sync.Mutex<u64> = rt_counter()
+        let run: RetryRun = run_with_retries(
+            bloodflow.http.RetryPolicy.none(),
+            rt_metadata(),
+            0u64,
+            || -> DownloadResult {
+                std.sync.Mutex.with<u64, ()>(calls, |mut n: u64| {
+                    n = n + 1u64
+                })
+                rt_failed()
+            },
+        )
+        assert run.attempts == 1u64
+        assert run.retried == 0u64
+        assert run.result.outcome is .ConnectFailed
+        assert rt_counted(calls) == 1u64
+        let _ = std.sync.Mutex.into_inner(move calls)
+    }
+}
+
+test "a retryable failure is retried until the budget is spent" {
+    provide { std.sys.Clock.Fixed } {
+        let calls: std.sync.Mutex<u64> = rt_counter()
+        let run: RetryRun = run_with_retries(
+            bloodflow.http.RetryPolicy.at_most(2u64),
+            rt_metadata(),
+            0u64,
+            || -> DownloadResult {
+                std.sync.Mutex.with<u64, ()>(calls, |mut n: u64| {
+                    n = n + 1u64
+                })
+                rt_failed()
+            },
+        )
+        assert run.attempts == 3u64
+        assert run.retried == 2u64
+        assert run.result.outcome is .ConnectFailed
+        assert rt_counted(calls) == 3u64
+        let _ = std.sync.Mutex.into_inner(move calls)
+    }
+}
+
+test "a success on the second attempt ends the run with one retry spent" {
+    provide { std.sys.Clock.Fixed } {
+        let calls: std.sync.Mutex<u64> = rt_counter()
+        let run: RetryRun = run_with_retries(
+            bloodflow.http.RetryPolicy.at_most(3u64),
+            rt_metadata(),
+            0u64,
+            || -> DownloadResult {
+                let seen: u64 = std.sync.Mutex.with<u64, u64>(calls, |mut n: u64| -> u64 {
+                    n = n + 1u64
+                    n
+                })
+                if seen == 1u64 {
+                    rt_failed()
+                } else {
+                    rt_completed(100u64)
+                }
+            },
+        )
+        assert run.attempts == 2u64
+        assert run.retried == 1u64
+        assert run.result.outcome is .Completed
+        assert run.result.progress.written == 100u64
+        let _ = std.sync.Mutex.into_inner(move calls)
+    }
+}
+
+test "a cancelled attempt is never retried, whatever the budget says" {
+    provide { std.sys.Clock.Fixed } {
+        let calls: std.sync.Mutex<u64> = rt_counter()
+        let run: RetryRun = run_with_retries(
+            bloodflow.http.RetryPolicy.at_most(3u64),
+            rt_metadata(),
+            0u64,
+            || -> DownloadResult {
+                std.sync.Mutex.with<u64, ()>(calls, |mut n: u64| {
+                    n = n + 1u64
+                })
+                rt_cancelled()
+            },
+        )
+        assert run.attempts == 1u64
+        assert run.retried == 0u64
+        assert run.result.outcome is .Cancelled
+        let _ = std.sync.Mutex.into_inner(move calls)
+    }
+}
+
+test "a failure that will not improve is not retried" {
+    provide { std.sys.Clock.Fixed } {
+        let calls: std.sync.Mutex<u64> = rt_counter()
+        let run: RetryRun = run_with_retries(
+            bloodflow.http.RetryPolicy.at_most(3u64),
+            rt_metadata(),
+            0u64,
+            || -> DownloadResult {
+                std.sync.Mutex.with<u64, ()>(calls, |mut n: u64| {
+                    n = n + 1u64
+                })
+                rt_tls_refused()
+            },
+        )
+        assert run.attempts == 1u64
+        assert run.retried == 0u64
+        assert run.result.outcome is .TlsUnavailable
+        let _ = std.sync.Mutex.into_inner(move calls)
+    }
+}
+
+test "a failure with no error carries no opinion and is not retried" {
+    provide { std.sys.Clock.Fixed } {
+        let calls: std.sync.Mutex<u64> = rt_counter()
+        let run: RetryRun = run_with_retries(
+            bloodflow.http.RetryPolicy.at_most(3u64),
+            rt_metadata(),
+            0u64,
+            || -> DownloadResult {
+                std.sync.Mutex.with<u64, ()>(calls, |mut n: u64| {
+                    n = n + 1u64
+                })
+                rt_silent()
+            },
+        )
+        assert run.attempts == 1u64
+        assert run.retried == 0u64
+        assert run.result.outcome is .ResponseFailed
+        let _ = std.sync.Mutex.into_inner(move calls)
+    }
+}

@@ -61,7 +61,8 @@ pub enum FetchOutcome {
     ResponseFailed,
     /// The response arrived and its status is not a success.
     StatusRejected,
-    /// The response is a redirect, which this phase refuses to follow rather than guesses at.
+    /// The response is a redirect, which this phase follows for http-to-http hops and otherwise
+    /// refuses: too many hops, a loop, or a target it cannot speak.
     RedirectNotFollowed,
     /// The destination could not be opened, so the body was never asked for.
     StorageOpenFailed,
@@ -79,6 +80,10 @@ pub enum FetchOutcome {
     RangeMismatch,
     /// The server answered `416`: the byte asked for is not in the resource it now holds.
     RangeNotSatisfiable,
+    /// The transfer was stopped because the caller asked for it to be cancelled.
+    Cancelled,
+    /// The transfer was stopped because the caller asked for it to be paused.
+    Paused,
 }
 
 /// The stable snake_case code of an outcome: `Completed.as_str()` is `"completed"`.
@@ -101,6 +106,8 @@ pub fn FetchOutcome.as_str(o: FetchOutcome) -> str {
         .RecoveryRefused => "recovery_refused",
         .RangeMismatch => "range_mismatch",
         .RangeNotSatisfiable => "range_not_satisfiable",
+        .Cancelled => "cancelled",
+        .Paused => "paused",
     }
 }
 
@@ -132,7 +139,8 @@ pub enum FetchError {
     Protocol { family: str, detail: str },
     /// The server answered with a status this phase does not accept as a download.
     StatusRejected { status: u16, reason: str },
-    /// The server answered with a redirect; following one is a feature this phase does not claim.
+    /// The server answered with a redirect this phase does not follow: too many hops, a target it
+    /// cannot speak, or a status outside the followed set.
     RedirectNotFollowed { status: u16, location: str },
     /// The destination was refused: `outcome` is the storage contract's own category.
     StorageOpen { outcome: str, detail: str },
@@ -148,6 +156,13 @@ pub enum FetchError {
     RangeRejected { detail: str },
     /// The server answered `416`: the offset asked for is past the resource it holds now.
     RangeNotSatisfiable { detail: str },
+    /// The transfer was stopped because the caller asked for it to be cancelled.
+    Cancelled { detail: str },
+    /// The transfer was stopped because the caller asked for it to be paused.
+    Paused { detail: str },
+    /// The server answered with a redirect whose target was already visited: the redirect chain
+    /// loops, so following it further would never arrive.
+    RedirectLoop { status: u16, location: str },
 }
 
 /// The step this failure belongs to.
@@ -169,6 +184,9 @@ pub fn FetchError.phase(e: FetchError) -> FetchPhase {
         .Recovery { .. } => .Recover,
         .RangeRejected { .. } => .Range,
         .RangeNotSatisfiable { .. } => .Range,
+        .Cancelled { .. } => .Transfer,
+        .Paused { .. } => .Transfer,
+        .RedirectLoop { .. } => .Status,
     }
 }
 
@@ -193,6 +211,9 @@ pub fn FetchError.outcome(e: FetchError) -> FetchOutcome {
         .Recovery { .. } => .RecoveryRefused,
         .RangeRejected { .. } => .RangeMismatch,
         .RangeNotSatisfiable { .. } => .RangeNotSatisfiable,
+        .Cancelled { .. } => .Cancelled,
+        .Paused { .. } => .Paused,
+        .RedirectLoop { .. } => .RedirectNotFollowed,
     }
 }
 
@@ -219,6 +240,9 @@ pub fn FetchError.code(e: FetchError) -> bloodflow.core.ErrorCode {
         .Recovery { .. } => bloodflow.core.ErrorCode.Filesystem,
         .RangeRejected { .. } => bloodflow.core.ErrorCode.IntegrityMismatch,
         .RangeNotSatisfiable { .. } => bloodflow.core.ErrorCode.SourceChanged,
+        .Cancelled { .. } => bloodflow.core.ErrorCode.Shutdown,
+        .Paused { .. } => bloodflow.core.ErrorCode.Shutdown,
+        .RedirectLoop { .. } => bloodflow.core.ErrorCode.UnsupportedCapability,
     }
 }
 
@@ -280,13 +304,37 @@ pub fn FetchError.text(e: FetchError) -> str {
         .Recovery { code, detail } => pair(code, detail),
         .RangeRejected { detail } => pair("range_rejected", detail),
         .RangeNotSatisfiable { detail } => pair("range_not_satisfiable", detail),
+        .Cancelled { detail } => pair("cancelled", detail),
+        .Paused { detail } => pair("paused", detail),
+        .RedirectLoop { status, location } => {
+            let out: str = std.text.with_capacity(56u64 + location.len)
+            out.push("redirect_loop: ")
+            std.text.push_u64(mut out, status.to_u64())
+            out.push(" points at a URL already visited: ")
+            out.push(location)
+            out
+        }
     }
 }
 
 /// The failure as the engine carries it.
+///
+/// A stop the caller asked for is not retryable: repeating a cancelled or paused transfer on
+/// purpose is a new command, never an automatic retry, so those two failures carry
+/// `retryable: false` even though their category (`.Shutdown`) is retryable for a provider that
+/// stopped on its own.
 pub fn FetchError.engine(e: FetchError) -> bloodflow.core.EngineError {
-    let code: bloodflow.core.ErrorCode = FetchError.code(e.clone())
-    bloodflow.core.EngineError.new(code, FetchError.text(e))
+    match e {
+        .Cancelled { .. } | .Paused { .. } => bloodflow.core.EngineError {
+            code: FetchError.code(e.clone()),
+            message: FetchError.text(e),
+            retryable: false,
+        },
+        _ => {
+            let code: bloodflow.core.ErrorCode = FetchError.code(e.clone())
+            bloodflow.core.EngineError.new(code, FetchError.text(e))
+        }
+    }
 }
 
 /// A failure `bloodflow.net` raised, kept with its own family and the address it was about.

@@ -14,8 +14,19 @@
 ///   actual transfer, at most `max_concurrent` at a time, and reports the engine's own progress, size
 ///   and outcome. Nothing is simulated: a completed entry in this queue means a file exists on disk
 ///   with the bytes the server promised, which `loopback_tests.blood` checks over a real socket. The
-///   resumable pair (`begin_resume` / `finish_resume`, Phase 2.38) is **not** wired into the queue yet:
-///   a failed row re-queues and asks for the whole file again.
+///   resumable pair (`begin_resume` / `finish_resume`, Phase 2.38) is wired into the queue through
+///   `pump.blood`: the pump takes the resumed path for every attempt, fresh or not, so a transfer
+///   failure after the first byte stored leaves a partial and a recovery record, and a failed row
+///   re-queues and continues where it stopped.
+/// - `pump.blood` — the queue pump: the one place that drives queued downloads through
+///   `start` → `complete` (always the resumed pair), in queue order, under `max_concurrent`. One
+///   exchange at a time, because `Pump.run` blocks the caller until the transfer answers — and the
+///   finish is the chunked loop now: each stored window is reported in the caller-owned live handle
+///   (`PumpLive`), whose measured speed and estimate the shell's rows show, and whose cancel and
+///   pause flags stop a transfer at the next window. The live window cannot act on it mid-transfer
+///   yet, because the shell's event loop is the pump's caller and a run blocks it.
+/// - `queue_file.blood` — the queue on disk: entries as `bloodflow.storage` queue records, staged,
+///   flushed and published by rename, recovered on start-up as paused, never auto-started.
 /// - `settings.blood` — validated preferences, persisted to a real file with the disk member's own
 ///   staging, flush and publish-by-rename, and read back through the same primitives.
 /// - `shortcut.blood` — the key map for both platform conventions, with the platform's own shortcuts
@@ -29,11 +40,11 @@
 /// screenshot claiming an application was launched.
 Package {
     name: "bloodflow.desktop"
-    caps: [.Fs, .Net]
-    test_caps: [.Env, .Fs, .Net]
+    caps: [.Clock, .Fs, .Net]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Scheduler]
     deps: [
         Dep { name: "bloodflow.disk", caps: [.Fs] },
-        Dep { name: "bloodflow.download", caps: [.Fs, .Net] },
+        Dep { name: "bloodflow.download", caps: [.Clock, .Fs, .Net] },
         Dep { name: "bloodflow.http", caps: [] },
         Dep { name: "bloodflow.storage", caps: [] },
         Dep { name: "bloodflow.ui", caps: [] },

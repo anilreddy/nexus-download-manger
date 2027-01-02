@@ -4,14 +4,23 @@
 /// the standard stream and a live clock. Everything it drives — the session, configuration loading,
 /// the exit codes and the diagnostics — lives in `bloodflow.session`, and the deterministic walkthrough
 /// program is `bloodflow.conformance`, so this package contains only the bootstrap.
+///
+/// The bootstrap also wires what the foundation can already prove: the settings file is loaded
+/// (defaults only when there is none, from the configuration's own knobs) and the file storage
+/// sink is provided, so a binary built on this program can start and complete a plain-HTTP
+/// download through the controller. The download engine provider is still the next step:
+/// `Session.init_engine` is the slot it plugs into, once a `DownloadEngine` layer exists.
 Package {
     name: "bloodflow.app"
     entry: "bloodflow.app.main"
-    caps: [.Clock, .Env, .Stdio]
-    test_caps: [.Clock, .Env, .Stdio]
+    caps: [.Clock, .Env, .Stdio, .Fs, .Net]
+    test_caps: [.Clock, .Env, .Stdio, .Fs, .Net]
     deps: [
         Dep { name: "bloodflow.config", caps: [] }
-        Dep { name: "bloodflow.session", caps: [.Clock, .Env, .Stdio] }
+        Dep { name: "bloodflow.session", caps: [.Clock, .Env, .Fs, .Net, .Stdio] }
         Dep { name: "bloodflow.runtime", caps: [.Clock, .Stdio] }
+        Dep { name: "bloodflow.desktop", caps: [.Clock, .Fs, .Net] }
+        Dep { name: "bloodflow.disk", caps: [.Fs] }
+        Dep { name: "bloodflow.storage", caps: [] }
     ]
 }

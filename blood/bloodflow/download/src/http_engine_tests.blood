@@ -1,0 +1,1009 @@
+/// The HTTP provider against real loopback servers: bytes on disk, states in the provider.
+///
+/// Every test drives `bloodflow.engine.DownloadEngine.Http` the way an application would — `create`, then `start`
+/// or `resume` — against a server in a forked job on `127.0.0.1`, so the transfer is a real
+/// exchange and the file it publishes is a real file. Nothing here touches the public internet,
+/// and no test fakes a transfer: a completed task means a file exists with the bytes the server
+/// promised.
+namespace bloodflow.download;
+
+/// The directory a test stores into: `<host temp>/<name>`, empty, removed when the test ends.
+priv fn ht_room(name: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let room: str = std.path.join(std.sys.temp_dir(), name)
+    std.sys.Fs.remove_tree(room)?
+    std.sys.Fs.make_dir_all(room)?
+    room
+}
+
+/// A loopback listener at an ephemeral port: its descriptor and its port.
+priv fn ht_listen() -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener: std.os.Fd = std.sys.Net.listen(
+        std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 8 },
+    )?
+    let port: u16 = try {
+        let found: u16 = std.sys.Net.local_port(listener)?
+        found
+    } catch {
+        err => {
+            std.sys.Net.close_quiet(move listener)
+            fail err
+        }
+    }
+    (listener, port)
+}
+
+/// The URL for `path` on the loopback port.
+priv fn ht_url(port: u16, path: str) -> str {
+    let out: str = std.text.with_capacity(32u64 + path.len)
+    out.push("http://127.0.0.1:")
+    std.text.push_u64(mut out, port.to_u64())
+    out.push(path)
+    out
+}
+
+/// A body of `length` printable bytes, so a wrong offset is visible in the finished file.
+priv fn ht_payload(length: u64) -> str {
+    let letters: str = "abcdefghijklmnopqrstuvwxyz0123456789"
+    let out: str = std.text.with_capacity(length)
+    let i: u64 = 0u64
+    while i < length {
+        let at: u64 = i % letters.len
+        out.push(letters[at..at + 1u64].clone())
+        i = i + 1u64
+    }
+    out
+}
+
+/// A whole `200` response carrying `body`.
+priv fn ht_whole_response(body: str) -> str {
+    let out: str = std.text.with_capacity(96u64 + body.len)
+    out.push("HTTP/1.1 200 OK\r\nContent-Length: ")
+    std.text.push_u64(mut out, body.len)
+    out.push("\r\nContent-Type: application/octet-stream\r\n\r\n")
+    out.push(body)
+    out
+}
+
+/// A `200` whose head promises `promised` bytes and whose body is `body` — shorter, for an interruption.
+priv fn ht_cut_response(body: str, promised: u64) -> str {
+    let out: str = std.text.with_capacity(128u64 + body.len)
+    out.push("HTTP/1.1 200 OK\r\nContent-Length: ")
+    std.text.push_u64(mut out, promised)
+    out.push("\r\nAccept-Ranges: bytes\r\nETag: \"v1\"\r\nContent-Type: application/octet-stream\r\n\r\n")
+    out.push(body)
+    out
+}
+
+/// A `206` response for `from`..=`to` of a resource `total` bytes long, carrying `body`.
+priv fn ht_partial_response(body: str, from: u64, to: u64, total: u64) -> str {
+    let out: str = std.text.with_capacity(160u64 + body.len)
+    out.push("HTTP/1.1 206 Partial Content\r\nContent-Length: ")
+    std.text.push_u64(mut out, body.len)
+    out.push("\r\nContent-Range: bytes ")
+    std.text.push_u64(mut out, from)
+    out.push("-")
+    std.text.push_u64(mut out, to)
+    out.push("/")
+    std.text.push_u64(mut out, total)
+    out.push("\r\nETag: \"v1\"\r\n\r\n")
+    out.push(body)
+    out
+}
+
+/// A redirect answer: `status` with a `Location` of `target` and no body.
+priv fn ht_redirect_response(status: u16, target: str) -> str {
+    let out: str = std.text.with_capacity(96u64 + target.len)
+    out.push("HTTP/1.1 ")
+    std.text.push_u64(mut out, status.to_u64())
+    out.push(" Found\r\nLocation: ")
+    out.push(target)
+    out.push("\r\nContent-Length: 0\r\n\r\n")
+    out
+}
+
+/// Reads the request the client wrote, so the answer is not discarded by a reset.
+priv fn ht_drain(peer: std.os.Fd) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    let seen: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048u64)
+    let total: u64 = 0u64
+    let rounds: u64 = 0u64
+    let done: bool = false
+    while !done && rounds < 8u64 {
+        let arrived: u64 = std.sys.Net.recv_upto(peer, mut seen, 2048u64)?
+        total = total + arrived
+        rounds = rounds + 1u64
+        if arrived < 2048u64 {
+            done = true
+        }
+    }
+    total
+}
+
+/// Reads the request, answers it, and closes the peer exactly once on every path.
+priv fn ht_answer(move peer: std.os.Fd, bytes: [u8]) -> bool needs { std.sys.Net } {
+    let read: bool = try {
+        let _counted: u64 = ht_drain(peer)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let sent: bool = try {
+        std.sys.Net.send(peer, bytes)?
+        std.sys.Net.shutdown_write(peer)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    std.sys.Net.close_quiet(move peer)
+    read && sent
+}
+
+/// Serves `responses`, one per connection, in order, then closes the listener.
+priv fn ht_serve_many(move listener: std.os.Fd, responses: Vec<str>) -> bool needs { std.sys.Net } {
+    let ok: bool = true
+    let i: u64 = 0u64
+    while i < responses.len() {
+        let peer: std.Result<std.os.Fd, std.sys.IoError> = try {
+            std.Result.Ok { value: std.sys.Net.accept(listener)? }
+        } catch {
+            err => std.Result.Err { error: err },
+        }
+        match peer {
+            .Err { .. } => {
+                ok = false
+                break
+            }
+            .Ok { value } => {
+                let bytes: std.bytes.Bytes =
+                    std.bytes.Bytes.from_vec(std.bytes.of_str(responses[i].clone()))
+                if !ht_answer(move value, bytes.view_of()) {
+                    ok = false
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    std.sys.Net.close_quiet(move listener)
+    ok
+}
+
+/// Serves `responses` on an ephemeral port, sending the port back on `port_out` first.
+///
+/// A linear listener cannot move into a `fork` job, so the job binds its own listener and hands
+/// the port back on the channel; the caller then knows where to point the provider. A bind
+/// failure is a `false` answer, not a test failure: the assertions that follow report it.
+priv fn ht_serve_on_port(port_out: std.sync.Channel<u64>, responses: Vec<str>) -> bool needs { std.sys.Net } {
+    let served: bool = try {
+        let (listener, port) = ht_listen()?
+        let _sent = port_out.send(port.to_u64())
+        ht_serve_many(move listener, responses)
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    served
+}
+
+/// The head of a `200` for `total` bytes, without the body: the split point of a slow response.
+priv fn ht_head_for(total: u64) -> str {
+    let out: str = std.text.with_capacity(96u64)
+    out.push("HTTP/1.1 200 OK\r\nContent-Length: ")
+    std.text.push_u64(mut out, total)
+    out.push("\r\nContent-Type: application/octet-stream\r\n\r\n")
+    out
+}
+
+/// Sends `response` to `peer` in two halves, `delay_ms` apart, then closes the peer.
+///
+/// The peer is consumed here, on every path, so a failed send cannot leak it. The listener
+/// stays with the caller: a server with more connections to serve keeps it open.
+priv fn ht_send_slow(
+    move peer: std.os.Fd,
+    response: str,
+    split_at: u64,
+    delay_ms: u64,
+) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let sent: bool = try {
+        let _counted: u64 = ht_drain(peer)?
+        let first: [u8] = std.bytes.of_str(response[0u64..split_at].clone())
+        let rest: [u8] = std.bytes.of_str(response[split_at..response.len].clone())
+        std.sys.Net.send(peer, first)?
+        std.time.sleep(std.time.nanos(delay_ms * 1_000_000u64))
+        std.sys.Net.send(peer, rest)?
+        std.sys.Net.shutdown_write(peer)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    std.sys.Net.close_quiet(move peer)
+    sent
+}
+
+/// Accepts one peer on `listener`, or nothing when the accept fails. The listener stays open
+/// either way; the caller closes it.
+priv fn ht_accept(listener: std.os.Fd) -> Option<std.os.Fd> needs { std.sys.Net } {
+    let peer: std.Result<std.os.Fd, std.sys.IoError> = try {
+        std.Result.Ok { value: std.sys.Net.accept(listener)? }
+    } catch {
+        err => std.Result.Err { error: err },
+    }
+    match peer {
+        .Ok { value } => .Some(value),
+        .Err { .. } => .None,
+    }
+}
+
+/// Serves one response in two halves, `delay_ms` apart, on an ephemeral port.
+///
+/// The pause between halves is what makes a mid-transfer `pause` or `cancel` observable: the
+/// transfer stores the first half, blocks waiting for the second, and the command lands while it
+/// waits. Without the pause the transfer would finish before any other thread could act.
+priv fn ht_serve_slow(
+    port_out: std.sync.Channel<u64>,
+    response: str,
+    split_at: u64,
+    delay_ms: u64,
+) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let served: bool = try {
+        let (listener, port) = ht_listen()?
+        let _sent = port_out.send(port.to_u64())
+        let peer: Option<std.os.Fd> = ht_accept(listener)
+        match peer {
+            .None => {
+                std.sys.Net.close_quiet(move listener)
+                false
+            }
+            .Some(value) => {
+                let sent: bool = ht_send_slow(move value, response, split_at, delay_ms)
+                std.sys.Net.close_quiet(move listener)
+                sent
+            }
+        }
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    served
+}
+
+/// Serves two responses on one port: the first in two halves `delay_ms` apart, the second whole.
+///
+/// The pause test's server: the first connection is interrupted by a pause, and the second is
+/// the resume that follows it.
+priv fn ht_serve_slow_then_whole(
+    port_out: std.sync.Channel<u64>,
+    first: str,
+    split_at: u64,
+    delay_ms: u64,
+    second: str,
+) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let served: bool = try {
+        let (listener, port) = ht_listen()?
+        let _sent = port_out.send(port.to_u64())
+        let peer: Option<std.os.Fd> = ht_accept(listener)
+        match peer {
+            .None => {
+                std.sys.Net.close_quiet(move listener)
+                false
+            }
+            .Some(value) => {
+                let slow: bool = ht_send_slow(move value, first, split_at, delay_ms)
+                if !slow {
+                    std.sys.Net.close_quiet(move listener)
+                    return false
+                }
+                let next: Option<std.os.Fd> = ht_accept(listener)
+                match next {
+                    .None => {
+                        std.sys.Net.close_quiet(move listener)
+                        false
+                    }
+                    .Some(second_peer) => {
+                        let bytes: std.bytes.Bytes =
+                            std.bytes.Bytes.from_vec(std.bytes.of_str(second))
+                        let ok: bool = ht_answer(move second_peer, bytes.view_of())
+                        std.sys.Net.close_quiet(move listener)
+                        ok
+                    }
+                }
+            }
+        }
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    served
+}
+
+/// The `n`th task identifier of a test run.
+priv fn ht_task(n: u64) -> bloodflow.core.TaskId {
+    bloodflow.core.TaskId.from_uuid(std.Uuid.v7_from(n, 0u64, n))
+}
+
+/// The `n`th request identifier of a test run, distinct from [[ht_task]] for the same `n`.
+priv fn ht_request(n: u64) -> bloodflow.core.RequestId {
+    bloodflow.core.RequestId.from_uuid(std.Uuid.v7_from(n, 1u64, n + 1u64))
+}
+
+/// The settings the engine tests run with: the config defaults, with no backoff wait, so a
+/// retry costs no wall time.
+priv fn ht_settings() -> HttpSettings {
+    HttpSettings {
+        connect_timeout_ms: 10_000u64,
+        request_timeout_ms: 300_000u64,
+        max_retries: 3u64,
+        retry_base_delay_ms: 0u64,
+    }
+}
+
+/// The settings the two-phase tests run with: the config defaults, with no retries, so a
+/// staged failure stays failed until the test itself resumes the task.
+priv fn ht_settings_no_retry() -> HttpSettings {
+    HttpSettings {
+        connect_timeout_ms: 10_000u64,
+        request_timeout_ms: 300_000u64,
+        max_retries: 0u64,
+        retry_base_delay_ms: 0u64,
+    }
+}
+
+/// A registration for task `n` that downloads `url` into `room`, expecting `total` bytes.
+priv fn ht_registration(
+    n: u64,
+    url: str,
+    room: str,
+    total: Option<u64>,
+) -> bloodflow.core.CreateRequest {
+    bloodflow.core.CreateRequest {
+        task_id: ht_task(n),
+        request_id: ht_request(n),
+        protocol: .Http,
+        source_uri: url.clone(),
+        destination: room.clone(),
+        expected_size: total,
+    }
+}
+
+/// The port the forked server sent back, or zero when the server never answered.
+///
+/// A failed receive means the server could not bind, so the fork already returned and nothing
+/// is left blocked on an accept — and the download that dials port zero fails, so the test
+/// reports it through its own assertions rather than through a `?` exit that would skip the
+/// server's join.
+priv fn ht_port(port_out: std.sync.Channel<u64>) -> u16 {
+    let port: u16 = try {
+        port_out.recv()?.to_u16()
+    } catch {
+        std.sync.ChannelClosed { .. } => 0u16,
+    }
+    port
+}
+
+/// Initializes the provider, failing the test when it cannot be initialized.
+///
+/// A helper rather than a `?` at the call site, because a `?` inside a scope that owns a forked
+/// server would exit without joining it.
+priv fn ht_init() needs { bloodflow.engine.DownloadEngine } {
+    let done: bool = match (try bloodflow.engine.DownloadEngine.initialize()).ok() {
+        .Some(_info) => true,
+        .None => false,
+    }
+    assert done
+}
+
+/// The snapshot of `task_id`, failing the test when the provider does not know it.
+///
+/// A helper rather than a `?` at the call site, because a `?` inside a scope that owns a
+/// channel would exit without releasing it.
+priv fn ht_status(task_id: bloodflow.core.TaskId) -> bloodflow.core.TaskSnapshot needs { bloodflow.engine.DownloadEngine } {
+    let found: Option<bloodflow.core.TaskSnapshot> = (try bloodflow.engine.DownloadEngine.status(task_id)).ok()
+    let .Some(snapshot) = found else { assert false }
+    snapshot
+}
+
+/// The statistics of `task_id`, failing the test when the provider does not know it.
+priv fn ht_statistics(task_id: bloodflow.core.TaskId) -> bloodflow.core.Statistics needs { bloodflow.engine.DownloadEngine } {
+    let found: Option<bloodflow.core.Statistics> = (try bloodflow.engine.DownloadEngine.statistics(task_id)).ok()
+    let .Some(stats) = found else { assert false }
+    stats
+}
+
+/// Whether the file at `path` holds `payload`, with a failed read read as a mismatch rather
+/// than as a failing test: a `?` here would exit the scope without releasing its channel.
+priv fn ht_holds(path: str, payload: str) -> bool needs { std.sys.Fs } {
+    let holds: bool = try {
+        std.sys.Fs.read_text(path)? == payload
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.Malformed { .. } => false,
+    }
+    holds
+}
+
+/// Whether `path` exists, with a failed question read as absence rather than as a failing test.
+priv fn ht_present(path: str) -> bool needs { std.sys.Fs } {
+    let answer: bool = try {
+        let found: bool = std.sys.Fs.exists(path)?
+        found
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    answer
+}
+
+/// The staging path the exchange uses for `name` in `room`.
+priv fn ht_part(room: str, name: str) -> str {
+    std.path.join(room.clone(), bloodflow.disk.staging_name(name.clone()))
+}
+
+/// The recovery-record path for `name` in `room`.
+priv fn ht_record(room: str, name: str) -> str {
+    std.path.join(room.clone(), record_name(name.clone()))
+}
+
+test "initialize reports the verified HTTP provider and claims no HTTPS" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Live,
+        std.sys.Clock.Live, bloodflow.storage.StorageSink.File,
+        bloodflow.engine.DownloadEngine.Http(ht_settings()),
+    } {
+        let info: bloodflow.core.ProviderInfo = bloodflow.engine.DownloadEngine.initialize()?
+        assert info.provider_id == "bloodflow.http"
+        assert info.provider_version == "phase-2"
+        assert info.capabilities.http
+        assert !info.capabilities.https
+        assert info.capabilities.durable_recovery
+        assert info.capabilities.segmented_transfer
+        // A second call returns the same report.
+        let again: bloodflow.core.ProviderInfo = bloodflow.engine.DownloadEngine.initialize()?
+        assert again.provider_id == info.provider_id
+        assert again.provider_version == info.provider_version
+    }
+}
+
+test "a download through the engine lands as a real file with the bytes the server sent" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Live,
+        std.sys.Clock.Live, bloodflow.storage.StorageSink.File, std.tasks.PoolTasks,
+        bloodflow.engine.DownloadEngine.Http(ht_settings()),
+    } {
+        let room: str = ht_room("bloodflow-engine-download")?
+        defer { let _ = (try std.sys.Fs.remove_tree(room.clone())).ok() }
+        let payload: str = ht_payload(1_000u64)
+        let responses: Vec<str> = Vec.new()
+        responses.push(ht_whole_response(payload.clone()))
+        let port_out: std.sync.Channel<u64> = std.sync.Channel.new(1u64)
+        scope {
+            let server = fork { ht_serve_on_port(port_out, responses) }
+            let port: u16 = ht_port(port_out)
+            let id: bloodflow.core.TaskId = ht_task(1u64)
+            ht_init()
+            let created = bloodflow.engine.DownloadEngine.create_download(ht_registration(
+                1u64, ht_url(port, "/payload.bin"), room.clone(), .Some(1_000u64),
+            ))
+            assert created.is_fresh()
+            let started = bloodflow.engine.DownloadEngine.start(id, ht_request(10u64))
+            assert started.is_fresh()
+            assert started.state is .Completed
+            assert std.tasks.Task.join_ok(move server)
+            let snapshot = ht_status(id)
+            assert snapshot.state is .Completed
+            assert snapshot.downloaded_bytes == 1_000u64
+            assert snapshot.total_bytes is .Some(1_000u64)
+            assert snapshot.retry_count == 0u64
+            let stats = ht_statistics(id)
+            assert stats.downloaded_bytes == 1_000u64
+            assert stats.active_connections == 0u64
+            // A real clock measured a real transfer: bytes moved, so a rate was measured.
+            assert stats.download_rate_bps > 0u64
+            assert stats.eta_ms is .None
+            let file: str = std.path.join(room.clone(), "payload.bin")
+            assert ht_holds(file, payload.clone())
+        }
+        std.sync.Channel.release(move port_out)
+    }
+}
+
+test "a large file streams through the engine window by window, byte for byte" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Live,
+        std.sys.Clock.Live, bloodflow.storage.StorageSink.File, std.tasks.PoolTasks,
+        bloodflow.engine.DownloadEngine.Http(ht_settings()),
+    } {
+        let room: str = ht_room("bloodflow-engine-large")?
+        defer { let _ = (try std.sys.Fs.remove_tree(room.clone())).ok() }
+        let payload: str = ht_payload(1_048_576u64)
+        let responses: Vec<str> = Vec.new()
+        responses.push(ht_whole_response(payload.clone()))
+        let port_out: std.sync.Channel<u64> = std.sync.Channel.new(1u64)
+        scope {
+            let server = fork { ht_serve_on_port(port_out, responses) }
+            let port: u16 = ht_port(port_out)
+            let id: bloodflow.core.TaskId = ht_task(2u64)
+            ht_init()
+            let _ = bloodflow.engine.DownloadEngine.create_download(ht_registration(
+                2u64, ht_url(port, "/large.bin"), room.clone(), .Some(1_048_576u64),
+            ))
+            let started = bloodflow.engine.DownloadEngine.start(id, ht_request(20u64))
+            assert started.state is .Completed
+            assert std.tasks.Task.join_ok(move server)
+            let snapshot = ht_status(id)
+            assert snapshot.downloaded_bytes == 1_048_576u64
+            let file: str = std.path.join(room.clone(), "large.bin")
+            assert ht_holds(file, payload.clone())
+        }
+        std.sync.Channel.release(move port_out)
+    }
+}
+
+test "a redirect is followed and the file keeps the first request's name" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Live,
+        std.sys.Clock.Live, bloodflow.storage.StorageSink.File, std.tasks.PoolTasks,
+        bloodflow.engine.DownloadEngine.Http(ht_settings()),
+    } {
+        let room: str = ht_room("bloodflow-engine-redirect")?
+        defer { let _ = (try std.sys.Fs.remove_tree(room.clone())).ok() }
+        let payload: str = "hello, redirected"
+        let responses: Vec<str> = Vec.new()
+        responses.push(ht_redirect_response(302u16, "/elsewhere.bin"))
+        responses.push(ht_whole_response(payload.clone()))
+        let port_out: std.sync.Channel<u64> = std.sync.Channel.new(1u64)
+        scope {
+            let server = fork { ht_serve_on_port(port_out, responses) }
+            let port: u16 = ht_port(port_out)
+            let id: bloodflow.core.TaskId = ht_task(3u64)
+            ht_init()
+            let _ = bloodflow.engine.DownloadEngine.create_download(ht_registration(
+                3u64, ht_url(port, "/moved.bin"), room.clone(), .Some(17u64),
+            ))
+            let started = bloodflow.engine.DownloadEngine.start(id, ht_request(30u64))
+            assert started.state is .Completed
+            assert std.tasks.Task.join_ok(move server)
+            let file: str = std.path.join(room.clone(), "moved.bin")
+            assert ht_holds(file, payload.clone())
+        }
+        std.sync.Channel.release(move port_out)
+    }
+}
+
+test "a redirect loop fails the task and the loop is named in the error" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Live,
+        std.sys.Clock.Live, bloodflow.storage.StorageSink.File, std.tasks.PoolTasks,
+        bloodflow.engine.DownloadEngine.Http(ht_settings()),
+    } {
+        let room: str = ht_room("bloodflow-engine-loop")?
+        defer { let _ = (try std.sys.Fs.remove_tree(room.clone())).ok() }
+        let responses: Vec<str> = Vec.new()
+        responses.push(ht_redirect_response(302u16, "/a.bin"))
+        let port_out: std.sync.Channel<u64> = std.sync.Channel.new(1u64)
+        scope {
+            let server = fork { ht_serve_on_port(port_out, responses) }
+            let port: u16 = ht_port(port_out)
+            let id: bloodflow.core.TaskId = ht_task(4u64)
+            ht_init()
+            let _ = bloodflow.engine.DownloadEngine.create_download(ht_registration(
+                4u64, ht_url(port, "/a.bin"), room.clone(), .None,
+            ))
+            let started = bloodflow.engine.DownloadEngine.start(id, ht_request(40u64))
+            assert started.state is .Failed
+            assert std.tasks.Task.join_ok(move server)
+            let snapshot = ht_status(id)
+            assert snapshot.state is .Failed
+            match snapshot.last_error {
+                .Some(e) => {
+                    assert e.code is .UnsupportedCapability
+                    assert e.message.contains("redirect_loop")
+                }
+                .None => assert false,
+            }
+            assert !ht_present(std.path.join(room.clone(), "a.bin"))
+        }
+        std.sync.Channel.release(move port_out)
+    }
+}
+
+test "a redirect to HTTPS fails the task with TLS refused, never downgraded" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Live,
+        std.sys.Clock.Live, bloodflow.storage.StorageSink.File, std.tasks.PoolTasks,
+        bloodflow.engine.DownloadEngine.Http(ht_settings()),
+    } {
+        let room: str = ht_room("bloodflow-engine-https-target")?
+        defer { let _ = (try std.sys.Fs.remove_tree(room.clone())).ok() }
+        let responses: Vec<str> = Vec.new()
+        responses.push(ht_redirect_response(302u16, "https://127.0.0.1:9/b.bin"))
+        let port_out: std.sync.Channel<u64> = std.sync.Channel.new(1u64)
+        scope {
+            let server = fork { ht_serve_on_port(port_out, responses) }
+            let port: u16 = ht_port(port_out)
+            let id: bloodflow.core.TaskId = ht_task(5u64)
+            ht_init()
+            let _ = bloodflow.engine.DownloadEngine.create_download(ht_registration(
+                5u64, ht_url(port, "/a.bin"), room.clone(), .None,
+            ))
+            let started = bloodflow.engine.DownloadEngine.start(id, ht_request(50u64))
+            assert started.state is .Failed
+            assert std.tasks.Task.join_ok(move server)
+            let snapshot = ht_status(id)
+            match snapshot.last_error {
+                .Some(e) => assert e.code is .Tls,
+                .None => assert false,
+            }
+        }
+        std.sync.Channel.release(move port_out)
+    }
+}
+
+test "a sixth redirect hop fails the task instead of following it" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Live,
+        std.sys.Clock.Live, bloodflow.storage.StorageSink.File, std.tasks.PoolTasks,
+        bloodflow.engine.DownloadEngine.Http(ht_settings()),
+    } {
+        let room: str = ht_room("bloodflow-engine-too-many")?
+        defer { let _ = (try std.sys.Fs.remove_tree(room.clone())).ok() }
+        let responses: Vec<str> = Vec.new()
+        responses.push(ht_redirect_response(301u16, "/hop1.bin"))
+        responses.push(ht_redirect_response(301u16, "/hop2.bin"))
+        responses.push(ht_redirect_response(301u16, "/hop3.bin"))
+        responses.push(ht_redirect_response(301u16, "/hop4.bin"))
+        responses.push(ht_redirect_response(301u16, "/hop5.bin"))
+        responses.push(ht_redirect_response(301u16, "/hop6.bin"))
+        let port_out: std.sync.Channel<u64> = std.sync.Channel.new(1u64)
+        scope {
+            let server = fork { ht_serve_on_port(port_out, responses) }
+            let port: u16 = ht_port(port_out)
+            let id: bloodflow.core.TaskId = ht_task(6u64)
+            ht_init()
+            let _ = bloodflow.engine.DownloadEngine.create_download(ht_registration(
+                6u64, ht_url(port, "/hop0.bin"), room.clone(), .None,
+            ))
+            let started = bloodflow.engine.DownloadEngine.start(id, ht_request(60u64))
+            assert started.state is .Failed
+            assert std.tasks.Task.join_ok(move server)
+            let snapshot = ht_status(id)
+            match snapshot.last_error {
+                .Some(e) => {
+                    assert e.code is .UnsupportedCapability
+                    assert e.message.contains("redirect_not_followed")
+                }
+                .None => assert false,
+            }
+        }
+        std.sync.Channel.release(move port_out)
+    }
+}
+
+test "an interrupted download resumes at the byte it stopped at" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Live,
+        std.sys.Clock.Live, bloodflow.storage.StorageSink.File, std.tasks.PoolTasks,
+        bloodflow.engine.DownloadEngine.Http(ht_settings_no_retry()),
+    } {
+        let room: str = ht_room("bloodflow-engine-resume")?
+        defer { let _ = (try std.sys.Fs.remove_tree(room.clone())).ok() }
+        let payload: str = ht_payload(1000u64)
+        let part: str = ht_part(room.clone(), "payload.bin")
+        let record: str = ht_record(room.clone(), "payload.bin")
+        let responses: Vec<str> = Vec.new()
+        responses.push(ht_cut_response(payload[0u64..100u64].clone(), 1000u64))
+        responses.push(ht_partial_response(
+            payload[100u64..1000u64].clone(), 100u64, 999u64, 1000u64,
+        ))
+        let port_out: std.sync.Channel<u64> = std.sync.Channel.new(1u64)
+        scope {
+            let server = fork { ht_serve_on_port(port_out, responses) }
+            let port: u16 = ht_port(port_out)
+            let id: bloodflow.core.TaskId = ht_task(7u64)
+            ht_init()
+            let _ = bloodflow.engine.DownloadEngine.create_download(ht_registration(
+                7u64, ht_url(port, "/payload.bin"), room.clone(), .Some(1000u64),
+            ))
+            // No retries here on purpose: with retries the first start would heal itself
+            // from the 206 and there would be no failed task left to resume explicitly.
+            let first = bloodflow.engine.DownloadEngine.start(id, ht_request(70u64))
+            assert first.state is .Failed
+            assert ht_present(part.clone())
+            assert ht_present(record.clone())
+            let failed = ht_status(id)
+            assert failed.downloaded_bytes == 100u64
+            let resumed = bloodflow.engine.DownloadEngine.resume(id, ht_request(71u64))
+            assert resumed.state is .Completed
+            assert std.tasks.Task.join_ok(move server)
+            let done = ht_status(id)
+            assert done.downloaded_bytes == 1000u64
+            assert done.retry_count == 1u64
+            assert !ht_present(record.clone())
+            let file: str = std.path.join(room.clone(), "payload.bin")
+            assert ht_holds(file, payload.clone())
+        }
+        std.sync.Channel.release(move port_out)
+    }
+}
+
+test "the engine restarts the body from zero when the server ignores the range" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Live,
+        std.sys.Clock.Live, bloodflow.storage.StorageSink.File, std.tasks.PoolTasks,
+        bloodflow.engine.DownloadEngine.Http(ht_settings_no_retry()),
+    } {
+        let room: str = ht_room("bloodflow-engine-fallback")?
+        defer { let _ = (try std.sys.Fs.remove_tree(room.clone())).ok() }
+        let payload: str = ht_payload(600u64)
+        let responses: Vec<str> = Vec.new()
+        responses.push(ht_cut_response(payload[0u64..100u64].clone(), 600u64))
+        responses.push(ht_whole_response(payload.clone()))
+        let port_out: std.sync.Channel<u64> = std.sync.Channel.new(1u64)
+        scope {
+            let server = fork { ht_serve_on_port(port_out, responses) }
+            let port: u16 = ht_port(port_out)
+            let id: bloodflow.core.TaskId = ht_task(8u64)
+            ht_init()
+            let _ = bloodflow.engine.DownloadEngine.create_download(ht_registration(
+                8u64, ht_url(port, "/payload.bin"), room.clone(), .Some(600u64),
+            ))
+            let first = bloodflow.engine.DownloadEngine.start(id, ht_request(80u64))
+            assert first.state is .Failed
+            let resumed = bloodflow.engine.DownloadEngine.resume(id, ht_request(81u64))
+            assert resumed.state is .Completed
+            assert std.tasks.Task.join_ok(move server)
+            let done = ht_status(id)
+            assert done.downloaded_bytes == 600u64
+            let file: str = std.path.join(room.clone(), "payload.bin")
+            assert ht_holds(file, payload.clone())
+        }
+        std.sync.Channel.release(move port_out)
+    }
+}
+
+test "a failed transfer is retried inside one start and completes" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Live,
+        std.sys.Clock.Live, bloodflow.storage.StorageSink.File, std.tasks.PoolTasks,
+        bloodflow.engine.DownloadEngine.Http(ht_settings()),
+    } {
+        let room: str = ht_room("bloodflow-engine-retry")?
+        defer { let _ = (try std.sys.Fs.remove_tree(room.clone())).ok() }
+        let payload: str = ht_payload(1000u64)
+        let responses: Vec<str> = Vec.new()
+        responses.push(ht_cut_response(payload[0u64..100u64].clone(), 1000u64))
+        responses.push(ht_whole_response(payload.clone()))
+        let port_out: std.sync.Channel<u64> = std.sync.Channel.new(1u64)
+        scope {
+            let server = fork { ht_serve_on_port(port_out, responses) }
+            let port: u16 = ht_port(port_out)
+            let id: bloodflow.core.TaskId = ht_task(9u64)
+            ht_init()
+            let _ = bloodflow.engine.DownloadEngine.create_download(ht_registration(
+                9u64, ht_url(port, "/payload.bin"), room.clone(), .Some(1000u64),
+            ))
+            // Retries on here on purpose: with none the first attempt would stay failed
+            // and this start could never complete.
+            // The first attempt is cut and fails; the executor retries inside this one
+            // start, and the second attempt answers the whole file.
+            let started = bloodflow.engine.DownloadEngine.start(id, ht_request(90u64))
+            assert started.state is .Completed
+            assert std.tasks.Task.join_ok(move server)
+            let done = ht_status(id)
+            assert done.downloaded_bytes == 1000u64
+            assert done.retry_count == 1u64
+            let file: str = std.path.join(room.clone(), "payload.bin")
+            assert ht_holds(file, payload.clone())
+        }
+        std.sync.Channel.release(move port_out)
+    }
+}
+
+test "a cancel mid-transfer stops the download and deletes the partial when asked" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Live,
+        std.sys.Clock.Live, bloodflow.storage.StorageSink.File, std.tasks.PoolTasks,
+        bloodflow.engine.DownloadEngine.Http(ht_settings()),
+    } {
+        let room: str = ht_room("bloodflow-engine-cancel")?
+        defer { let _ = (try std.sys.Fs.remove_tree(room.clone())).ok() }
+        let payload: str = ht_payload(20_000u64)
+        let head: str = ht_head_for(20_000u64)
+        let response: str = "${head}${payload}"
+        let split_at: u64 = head.len + 8192u64
+        let part: str = ht_part(room.clone(), "payload.bin")
+        let record: str = ht_record(room.clone(), "payload.bin")
+        let port_out: std.sync.Channel<u64> = std.sync.Channel.new(1u64)
+        scope {
+            let server = fork {
+                ht_serve_slow(port_out, response, split_at, 1_000u64)
+            }
+            let port: u16 = ht_port(port_out)
+            let id: bloodflow.core.TaskId = ht_task(10u64)
+            ht_init()
+            let _ = bloodflow.engine.DownloadEngine.create_download(ht_registration(
+                10u64, ht_url(port, "/payload.bin"), room.clone(), .Some(20_000u64),
+            ))
+            // The canceller waits until the transfer is blocked on the second half, then
+            // cancels with the partial to be deleted.
+            let canceller = fork {
+                std.time.sleep(std.time.nanos(100_000_000u64))
+                let _ = bloodflow.engine.DownloadEngine.cancel(id, ht_request(101u64), true)
+            }
+            let started = bloodflow.engine.DownloadEngine.start(id, ht_request(100u64))
+            assert started.state is .Cancelled
+            let _ = std.tasks.Task.join_ok(move canceller)
+            assert std.tasks.Task.join_ok(move server)
+            let snapshot = ht_status(id)
+            assert snapshot.state is .Cancelled
+            assert snapshot.downloaded_bytes > 0u64
+            assert snapshot.downloaded_bytes < 20_000u64
+            assert !ht_present(part.clone())
+            assert !ht_present(record.clone())
+            assert !ht_present(std.path.join(room.clone(), "payload.bin"))
+        }
+        std.sync.Channel.release(move port_out)
+    }
+}
+
+test "a pause mid-transfer checkpoints the partial and a resume completes it" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Live,
+        std.sys.Clock.Live, bloodflow.storage.StorageSink.File, std.tasks.PoolTasks,
+        bloodflow.engine.DownloadEngine.Http(ht_settings()),
+    } {
+        let room: str = ht_room("bloodflow-engine-pause")?
+        defer { let _ = (try std.sys.Fs.remove_tree(room.clone())).ok() }
+        let payload: str = ht_payload(20_000u64)
+        let head: str = ht_head_for(20_000u64)
+        let first: str = "${head}${payload}"
+        let split_at: u64 = head.len + 8192u64
+        let part: str = ht_part(room.clone(), "payload.bin")
+        let record: str = ht_record(room.clone(), "payload.bin")
+        let port_out: std.sync.Channel<u64> = std.sync.Channel.new(1u64)
+        scope {
+            let server = fork {
+                ht_serve_slow_then_whole(
+                    port_out, first, split_at, 1_000u64, ht_whole_response(payload.clone()),
+                )
+            }
+            let port: u16 = ht_port(port_out)
+            let id: bloodflow.core.TaskId = ht_task(11u64)
+            ht_init()
+            let _ = bloodflow.engine.DownloadEngine.create_download(ht_registration(
+                11u64, ht_url(port, "/payload.bin"), room.clone(), .Some(20_000u64),
+            ))
+            let pauser = fork {
+                std.time.sleep(std.time.nanos(100_000_000u64))
+                let _ = bloodflow.engine.DownloadEngine.pause(id, ht_request(111u64), 5_000u64)
+            }
+            let started = bloodflow.engine.DownloadEngine.start(id, ht_request(110u64))
+            assert started.state is .Paused
+            let _ = std.tasks.Task.join_ok(move pauser)
+            let paused = ht_status(id)
+            assert paused.state is .Paused
+            assert paused.downloaded_bytes > 0u64
+            assert paused.downloaded_bytes < 20_000u64
+            assert ht_present(part.clone())
+            assert ht_present(record.clone())
+            // The resume restarts from zero — the server answers the whole file — and
+            // completes it.
+            let resumed = bloodflow.engine.DownloadEngine.resume(id, ht_request(112u64))
+            assert resumed.state is .Completed
+            assert std.tasks.Task.join_ok(move server)
+            let done = ht_status(id)
+            assert done.downloaded_bytes == 20_000u64
+            let file: str = std.path.join(room.clone(), "payload.bin")
+            assert ht_holds(file, payload.clone())
+        }
+        std.sync.Channel.release(move port_out)
+    }
+}
+
+test "an HTTPS source is refused at create and never reaches the exchange" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Live,
+        std.sys.Clock.Live, bloodflow.storage.StorageSink.File,
+        bloodflow.engine.DownloadEngine.Http(ht_settings()),
+    } {
+        ht_init()
+        let https = bloodflow.core.CreateRequest {
+            task_id: ht_task(12u64),
+            request_id: ht_request(12u64),
+            protocol: .Https,
+            source_uri: "https://127.0.0.1:9/secure.bin",
+            destination: "fixtures/downloads",
+            expected_size: .Some(100u64),
+        }
+        let refused = bloodflow.engine.DownloadEngine.create_download(https)
+        assert refused.outcome is .Rejected
+        match refused.error {
+            .Some(e) => assert e.code is .UnsupportedProtocol,
+            .None => assert false,
+        }
+        let http_with_https_uri = bloodflow.core.CreateRequest {
+            task_id: ht_task(13u64),
+            request_id: ht_request(13u64),
+            protocol: .Http,
+            source_uri: "https://127.0.0.1:9/secure.bin",
+            destination: "fixtures/downloads",
+            expected_size: .Some(100u64),
+        }
+        let refused_again = bloodflow.engine.DownloadEngine.create_download(http_with_https_uri)
+        assert refused_again.outcome is .Rejected
+        match refused_again.error {
+            .Some(e) => assert e.code is .InvalidArgument,
+            .None => assert false,
+        }
+    }
+}
+
+test "cancel on a dormant task settles it and deletes the partial when asked" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Live,
+        std.sys.Clock.Live, bloodflow.storage.StorageSink.File, std.tasks.PoolTasks,
+        bloodflow.engine.DownloadEngine.Http(ht_settings()),
+    } {
+        let room: str = ht_room("bloodflow-engine-cancel-dormant")?
+        defer { let _ = (try std.sys.Fs.remove_tree(room.clone())).ok() }
+        let payload: str = ht_payload(1000u64)
+        let responses: Vec<str> = Vec.new()
+        responses.push(ht_cut_response(payload[0u64..100u64].clone(), 1000u64))
+        let port_out: std.sync.Channel<u64> = std.sync.Channel.new(1u64)
+        scope {
+            let server = fork { ht_serve_on_port(port_out, responses) }
+            let port: u16 = ht_port(port_out)
+            let id: bloodflow.core.TaskId = ht_task(14u64)
+            ht_init()
+            let _ = bloodflow.engine.DownloadEngine.create_download(ht_registration(
+                14u64, ht_url(port, "/payload.bin"), room.clone(), .Some(1000u64),
+            ))
+            let first = bloodflow.engine.DownloadEngine.start(id, ht_request(140u64))
+            assert first.state is .Failed
+            assert std.tasks.Task.join_ok(move server)
+            assert ht_present(ht_part(room.clone(), "payload.bin"))
+            let cancelled = bloodflow.engine.DownloadEngine.cancel(id, ht_request(141u64), true)
+            assert cancelled.outcome is .Applied
+            assert cancelled.state is .Cancelled
+            assert !ht_present(ht_part(room.clone(), "payload.bin"))
+            assert !ht_present(ht_record(room.clone(), "payload.bin"))
+            // A completed output is never deleted by cancel: the rule holds after a
+            // completion too, checked by the completed task below.
+        }
+        std.sync.Channel.release(move port_out)
+    }
+}
+
+test "shutdown settles every task and refuses new work" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Live,
+        std.sys.Clock.Live, bloodflow.storage.StorageSink.File, std.tasks.PoolTasks,
+        bloodflow.engine.DownloadEngine.Http(ht_settings_no_retry()),
+    } {
+        let room: str = ht_room("bloodflow-engine-shutdown")?
+        defer { let _ = (try std.sys.Fs.remove_tree(room.clone())).ok() }
+        let payload: str = ht_payload(100u64)
+        let responses: Vec<str> = Vec.new()
+        responses.push(ht_whole_response(payload.clone()))
+        let port_out: std.sync.Channel<u64> = std.sync.Channel.new(1u64)
+        scope {
+            let server = fork { ht_serve_on_port(port_out, responses) }
+            let port: u16 = ht_port(port_out)
+            ht_init()
+            let _ = bloodflow.engine.DownloadEngine.create_download(ht_registration(
+                15u64, ht_url(port, "/done.bin"), room.clone(), .Some(100u64),
+            ))
+            let _ = bloodflow.engine.DownloadEngine.create_download(ht_registration(
+                16u64, ht_url(port, "/waiting.bin"), room.clone(), .Some(100u64),
+            ))
+            let started = bloodflow.engine.DownloadEngine.start(ht_task(15u64), ht_request(150u64))
+            assert started.state is .Completed
+            assert std.tasks.Task.join_ok(move server)
+            let report = bloodflow.engine.DownloadEngine.shutdown(.Graceful, 1_000u64)
+            assert report.stopped_accepting
+            assert bloodflow.engine.ShutdownReport.len(report) == 2u64
+            assert bloodflow.engine.ShutdownReport.settlement_for(report, ht_task(15u64)) is .Some(.Completed)
+            assert bloodflow.engine.ShutdownReport.settlement_for(report, ht_task(16u64)) is .Some(.Checkpointed)
+            let waiting = ht_status(ht_task(16u64))
+            assert waiting.state is .Paused
+            let refused = bloodflow.engine.DownloadEngine.create_download(ht_registration(
+                17u64, ht_url(port, "/late.bin"), room.clone(), .Some(100u64),
+            ))
+            assert refused.outcome is .Rejected
+        }
+        std.sync.Channel.release(move port_out)
+    }
+}

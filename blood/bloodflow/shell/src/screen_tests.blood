@@ -2,6 +2,31 @@
 /// controller and the real paint list.
 namespace bloodflow.shell;
 
+/// The stamp every screen test carries: a fixed time, so the queue's timestamps are asserted
+/// rather than read from a clock the test does not control.
+priv const STAMP: u64 = 1767360000000u64;
+
+/// A click, with the services the screen's commands need held by the calling test: the
+/// filesystem for a confirmed delete, and the network and storage for a start that drives the
+/// pump. The test provides the layers; a helper may not introduce them.
+priv fn tap(mut s: Screen, x: u64, y: u64, button: u64)
+    needs {
+        std.sys.Dns, std.sys.Fs, std.sys.Net, bloodflow.storage.StorageSink,
+        bloodflow.disk.DiskControl,
+    } {
+    Screen.click(mut s, x, y, button, STAMP)
+}
+
+/// A key, with the services the screen's commands need held by the calling test, answering the
+/// intent it raised.
+priv fn press(mut s: Screen, primary: bool, shift: bool, key: str, live: bloodflow.desktop.PumpLive) -> bloodflow.window.Intent
+    needs {
+        std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, bloodflow.storage.StorageSink,
+        bloodflow.disk.DiskControl,
+    } {
+    Screen.key(mut s, primary, shift, key, STAMP, live)
+}
+
 /// A screen over an empty queue, at the shell's window size, with the lifecycle driven to Focused.
 priv fn focused_screen() -> Screen {
     let settings: bloodflow.desktop.Settings = bloodflow.desktop.Settings.defaults("downloads")
@@ -22,14 +47,14 @@ priv fn focused_screen() -> Screen {
 /// A screen with two queued downloads in it, focused and ready for input.
 priv fn two_downloads() -> Screen {
     let s: Screen = focused_screen()
-    match bloodflow.desktop.Controller.add(s.controller, "http://example.org/ubuntu.iso") {
+    match bloodflow.desktop.Controller.add(s.controller, "http://example.org/ubuntu.iso", 1000u64) {
         .Queued { id, controller } => {
             s.controller = controller
             s.selected = .Some(id)
         },
         .Refused { .. } => assert false,
     }
-    match bloodflow.desktop.Controller.add(s.controller, "http://mirror.example.org/kernel.tar.xz") {
+    match bloodflow.desktop.Controller.add(s.controller, "http://mirror.example.org/kernel.tar.xz", 2000u64) {
         .Queued { id, controller } => {
             s.controller = controller
         },
@@ -39,214 +64,853 @@ priv fn two_downloads() -> Screen {
 }
 
 test "an empty screen is the empty state, with no counts and no selection" {
-    let s: Screen = focused_screen()
-    let view: bloodflow.render.View = Screen.view(s)
-    assert view.screen is bloodflow.ui.Screen.Empty
-    assert bloodflow.ui.Counts.total(view.counts) == 0u64
-    assert view.selected is .None
-    assert !view.details
-    assert !view.dialog
-    assert !view.menu
-    assert view.rows.is_empty()
+    provide {
+        std.sys.SystemFs, std.sys.Net.Live, std.sys.Dns.Live,
+        bloodflow.storage.StorageSink.File,
+    } {
+        let live: bloodflow.desktop.PumpLive = bloodflow.desktop.PumpLive.new()
+        defer { bloodflow.desktop.PumpLive.release(move live) }
+        let s: Screen = focused_screen()
+        let view: bloodflow.render.View = Screen.view(s, live)
+        assert view.screen is bloodflow.ui.Screen.Empty
+        assert bloodflow.ui.Counts.total(view.counts) == 0u64
+        assert view.selected is .None
+        assert !view.details
+        assert !view.dialog
+        assert !view.menu
+        assert view.rows.is_empty()
+    }
 }
 
 test "rows carry the file name and the host, and no invented speed" {
-    let s: Screen = two_downloads()
-    let rows: Vec<bloodflow.ui.Row> = Screen.rows(s)
-    assert rows.len() == 2u64
-    assert rows[0].name == "ubuntu.iso"
-    assert rows[0].source == "example.org"
-    assert rows[0].size is .None
-    assert rows[0].speed is .None
-    assert rows[1].source == "mirror.example.org"
-    let view: bloodflow.render.View = Screen.view(s)
-    assert view.screen is bloodflow.ui.Screen.Content
-    assert view.counts.queued == 2u64
+    provide {
+        std.sys.SystemFs, std.sys.Net.Live, std.sys.Dns.Live,
+        bloodflow.storage.StorageSink.File,
+    } {
+        let live: bloodflow.desktop.PumpLive = bloodflow.desktop.PumpLive.new()
+        defer { bloodflow.desktop.PumpLive.release(move live) }
+        let s: Screen = two_downloads()
+        let rows: Vec<bloodflow.ui.Row> = Screen.rows(s)
+        assert rows.len() == 2u64
+        assert rows[0].name == "ubuntu.iso"
+        assert rows[0].source == "example.org"
+        assert rows[0].size is .None
+        assert rows[0].speed is .None
+        assert rows[1].source == "mirror.example.org"
+        let view: bloodflow.render.View = Screen.view(s, live)
+        assert view.screen is bloodflow.ui.Screen.Content
+        assert view.counts.queued == 2u64
+    }
 }
 
 test "clicking a sidebar section selects it" {
-    let s: Screen = two_downloads()
-    let l: bloodflow.ui.Layout = bloodflow.ui.Layout.of(1180u64, 760u64)
-    let area: bloodflow.render.Area = bloodflow.render.nav_item_area(l, 3u64)
-    Screen.click(mut s, area.x + 4u64, area.y + 4u64, 1u64)
-    assert s.navigation.section is bloodflow.ui.Section.Completed
-    assert s.focus is .Sidebar
-    let view: bloodflow.render.View = Screen.view(s)
-    assert view.screen is bloodflow.ui.Screen.Empty
+    provide {
+        std.sys.SystemFs, std.sys.Net.Live, std.sys.Dns.Live,
+        bloodflow.storage.StorageSink.File,
+    } {
+        let live: bloodflow.desktop.PumpLive = bloodflow.desktop.PumpLive.new()
+        defer { bloodflow.desktop.PumpLive.release(move live) }
+        let s: Screen = two_downloads()
+        let l: bloodflow.ui.Layout = bloodflow.ui.Layout.of(1180u64, 760u64)
+        let area: bloodflow.render.Area = bloodflow.render.nav_item_area(l, 3u64)
+        tap(mut s, area.x + 4u64, area.y + 4u64, 1u64)
+        assert s.navigation.section is bloodflow.ui.Section.Completed
+        assert s.focus is .Sidebar
+        let view: bloodflow.render.View = Screen.view(s, live)
+        assert view.screen is bloodflow.ui.Screen.Empty
+    }
 }
 
 test "clicking a row selects it and opens the details panel" {
-    let s: Screen = two_downloads()
-    let l: bloodflow.ui.Layout = bloodflow.ui.Layout.of(1180u64, 760u64)
-    let area: bloodflow.render.Area = bloodflow.render.row_area(l, 0u64, false)
-    Screen.click(mut s, area.x + 10u64, area.y + 10u64, 1u64)
-    assert s.selected is .Some(2u64)
-    assert s.details
-    assert s.focus is .List
+    provide {
+        std.sys.SystemFs, std.sys.Net.Live, std.sys.Dns.Live,
+        bloodflow.storage.StorageSink.File,
+    } {
+        let s: Screen = two_downloads()
+        let l: bloodflow.ui.Layout = bloodflow.ui.Layout.of(1180u64, 760u64)
+        let area: bloodflow.render.Area = bloodflow.render.row_area(l, 0u64, false)
+        tap(mut s, area.x + 10u64, area.y + 10u64, 1u64)
+        assert s.selected is .Some(2u64)
+        assert s.details
+        assert s.focus is .List
+    }
 }
 
 test "clicking the search field focuses it, and clicking empty canvas clears the focus" {
-    let s: Screen = two_downloads()
-    let l: bloodflow.ui.Layout = bloodflow.ui.Layout.of(1180u64, 760u64)
-    let field: bloodflow.render.Area = bloodflow.render.toolbar_search_area(l)
-    Screen.click(mut s, field.x + 4u64, field.y + 4u64, 1u64)
-    assert s.focus is .Search
-    let view: bloodflow.render.View = Screen.view(s)
-    assert view.focus_search
-    Screen.click(mut s, 600u64, 700u64, 1u64)
-    assert s.focus is .None
+    provide {
+        std.sys.SystemFs, std.sys.Net.Live, std.sys.Dns.Live,
+        bloodflow.storage.StorageSink.File,
+    } {
+        let live: bloodflow.desktop.PumpLive = bloodflow.desktop.PumpLive.new()
+        defer { bloodflow.desktop.PumpLive.release(move live) }
+        let s: Screen = two_downloads()
+        let l: bloodflow.ui.Layout = bloodflow.ui.Layout.of(1180u64, 760u64)
+        let field: bloodflow.render.Area = bloodflow.render.toolbar_search_area(l)
+        tap(mut s, field.x + 4u64, field.y + 4u64, 1u64)
+        assert s.focus is .Search
+        let view: bloodflow.render.View = Screen.view(s, live)
+        assert view.focus_search
+        tap(mut s, 600u64, 700u64, 1u64)
+        assert s.focus is .None
+    }
 }
 
 test "clicking the toolbar action opens the dialog, and its secondary button closes it" {
-    let s: Screen = two_downloads()
-    let l: bloodflow.ui.Layout = bloodflow.ui.Layout.of(1180u64, 760u64)
-    let action: bloodflow.render.Area = bloodflow.render.toolbar_action_area(l)
-    Screen.click(mut s, action.x + 4u64, action.y + 4u64, 1u64)
-    assert s.dialog
-    assert s.focus is .Dialog
-    let secondary: bloodflow.render.Area = bloodflow.render.dialog_secondary_area(l)
-    Screen.click(mut s, secondary.x + 4u64, secondary.y + 4u64, 1u64)
-    assert !s.dialog
-    assert s.focus is .None
+    provide {
+        std.sys.SystemFs, std.sys.Net.Live, std.sys.Dns.Live,
+        bloodflow.storage.StorageSink.File,
+    } {
+        let s: Screen = two_downloads()
+        let l: bloodflow.ui.Layout = bloodflow.ui.Layout.of(1180u64, 760u64)
+        let action: bloodflow.render.Area = bloodflow.render.toolbar_action_area(l)
+        tap(mut s, action.x + 4u64, action.y + 4u64, 1u64)
+        assert s.dialog
+        assert s.focus is .Dialog
+        let secondary: bloodflow.render.Area = bloodflow.render.dialog_secondary_area(l)
+        tap(mut s, secondary.x + 4u64, secondary.y + 4u64, 1u64)
+        assert !s.dialog
+        assert s.focus is .None
+    }
 }
 
 test "the dialog's primary button does nothing while its input is empty" {
-    let s: Screen = two_downloads()
-    let l: bloodflow.ui.Layout = bloodflow.ui.Layout.of(1180u64, 760u64)
-    let action: bloodflow.render.Area = bloodflow.render.toolbar_action_area(l)
-    Screen.click(mut s, action.x + 4u64, action.y + 4u64, 1u64)
-    let primary: bloodflow.render.Area = bloodflow.render.dialog_primary_area(l)
-    Screen.click(mut s, primary.x + 4u64, primary.y + 4u64, 1u64)
-    assert s.dialog
-    let card: bloodflow.render.Area = bloodflow.render.dialog_card_area(l)
-    Screen.click(mut s, card.x - 10u64, card.y - 10u64, 1u64)
-    assert !s.dialog
+    provide {
+        std.sys.SystemFs, std.sys.Net.Live, std.sys.Dns.Live,
+        bloodflow.storage.StorageSink.File,
+    } {
+        let s: Screen = two_downloads()
+        let l: bloodflow.ui.Layout = bloodflow.ui.Layout.of(1180u64, 760u64)
+        let action: bloodflow.render.Area = bloodflow.render.toolbar_action_area(l)
+        tap(mut s, action.x + 4u64, action.y + 4u64, 1u64)
+        let primary: bloodflow.render.Area = bloodflow.render.dialog_primary_area(l)
+        tap(mut s, primary.x + 4u64, primary.y + 4u64, 1u64)
+        assert s.dialog
+        let card: bloodflow.render.Area = bloodflow.render.dialog_card_area(l)
+        tap(mut s, card.x - 10u64, card.y - 10u64, 1u64)
+        assert !s.dialog
+    }
 }
 
 test "a right click on a row opens the menu, and any click closes it" {
-    let s: Screen = two_downloads()
-    let l: bloodflow.ui.Layout = bloodflow.ui.Layout.of(1180u64, 760u64)
-    let area: bloodflow.render.Area = bloodflow.render.row_area(l, 0u64, false)
-    Screen.click(mut s, area.x + 10u64, area.y + 10u64, 3u64)
-    assert s.menu
-    assert s.selected is .Some(2u64)
-    Screen.click(mut s, area.x + 10u64, area.y + 10u64, 1u64)
-    assert !s.menu
+    provide {
+        std.sys.SystemFs, std.sys.Net.Live, std.sys.Dns.Live,
+        bloodflow.storage.StorageSink.File,
+    } {
+        let s: Screen = two_downloads()
+        let l: bloodflow.ui.Layout = bloodflow.ui.Layout.of(1180u64, 760u64)
+        let area: bloodflow.render.Area = bloodflow.render.row_area(l, 0u64, false)
+        tap(mut s, area.x + 10u64, area.y + 10u64, 3u64)
+        assert s.menu
+        assert s.selected is .Some(2u64)
+        tap(mut s, area.x + 10u64, area.y + 10u64, 1u64)
+        assert !s.menu
+    }
 }
 
 test "hover names the control under the pointer, and nothing when it is over nothing" {
-    let s: Screen = two_downloads()
-    let l: bloodflow.ui.Layout = bloodflow.ui.Layout.of(1180u64, 760u64)
-    let nav: bloodflow.render.Area = bloodflow.render.nav_item_area(l, 1u64)
-    Screen.hover(mut s, nav.x + 4u64, nav.y + 4u64)
-    assert s.hot is .Nav(1u64)
-    let view: bloodflow.render.View = Screen.view(s)
-    assert view.hover_nav is .Some(1u64)
-    let row: bloodflow.render.Area = bloodflow.render.row_area(l, 0u64, false)
-    Screen.hover(mut s, row.x + 10u64, row.y + 10u64)
-    assert s.hot is .Row(2u64)
-    Screen.hover(mut s, 1170u64, 750u64)
-    assert s.hot is .None
+    provide {
+        std.sys.SystemFs, std.sys.Net.Live, std.sys.Dns.Live,
+        bloodflow.storage.StorageSink.File,
+    } {
+        let live: bloodflow.desktop.PumpLive = bloodflow.desktop.PumpLive.new()
+        defer { bloodflow.desktop.PumpLive.release(move live) }
+        let s: Screen = two_downloads()
+        let l: bloodflow.ui.Layout = bloodflow.ui.Layout.of(1180u64, 760u64)
+        let nav: bloodflow.render.Area = bloodflow.render.nav_item_area(l, 1u64)
+        Screen.hover(mut s, nav.x + 4u64, nav.y + 4u64)
+        assert s.hot is .Nav(1u64)
+        let view: bloodflow.render.View = Screen.view(s, live)
+        assert view.hover_nav is .Some(1u64)
+        let row: bloodflow.render.Area = bloodflow.render.row_area(l, 0u64, false)
+        Screen.hover(mut s, row.x + 10u64, row.y + 10u64)
+        assert s.hot is .Row(2u64)
+        Screen.hover(mut s, 1170u64, 750u64)
+        assert s.hot is .None
+    }
 }
 
 test "Tab walks the focus order, and stays in the dialog while it is open" {
-    let s: Screen = two_downloads()
-    assert s.focus is .None
-    Screen.key(mut s, false, false, "tab")
-    assert s.focus is .Sidebar
-    Screen.key(mut s, false, false, "tab")
-    assert s.focus is .Search
-    Screen.key(mut s, false, true, "tab")
-    assert s.focus is .Sidebar
-    let l: bloodflow.ui.Layout = bloodflow.ui.Layout.of(1180u64, 760u64)
-    let action: bloodflow.render.Area = bloodflow.render.toolbar_action_area(l)
-    Screen.click(mut s, action.x + 4u64, action.y + 4u64, 1u64)
-    assert s.focus is .Dialog
-    Screen.key(mut s, false, false, "tab")
-    assert s.focus is .Dialog
+    provide {
+        std.sys.SystemFs, std.sys.Net.Live, std.sys.Dns.Live,
+        bloodflow.storage.StorageSink.File,
+        std.sys.Clock.Live,
+    } {
+        let live: bloodflow.desktop.PumpLive = bloodflow.desktop.PumpLive.new()
+        defer { bloodflow.desktop.PumpLive.release(move live) }
+        let s: Screen = two_downloads()
+        assert s.focus is .None
+        press(mut s, false, false, "tab", live)
+        assert s.focus is .Sidebar
+        press(mut s, false, false, "tab", live)
+        assert s.focus is .Search
+        press(mut s, false, true, "tab", live)
+        assert s.focus is .Sidebar
+        let l: bloodflow.ui.Layout = bloodflow.ui.Layout.of(1180u64, 760u64)
+        let action: bloodflow.render.Area = bloodflow.render.toolbar_action_area(l)
+        tap(mut s, action.x + 4u64, action.y + 4u64, 1u64)
+        assert s.focus is .Dialog
+        press(mut s, false, false, "tab", live)
+        assert s.focus is .Dialog
+    }
 }
 
 test "typing in the search field edits the query, and Escape clears it" {
-    let s: Screen = two_downloads()
-    Screen.key(mut s, false, false, "tab")
-    Screen.key(mut s, false, false, "tab")
-    assert s.focus is .Search
-    Screen.key(mut s, false, false, "u")
-    Screen.key(mut s, false, false, "b")
-    assert s.query.text == "ub"
-    Screen.key(mut s, false, false, "BackSpace")
-    assert s.query.text == "u"
-    Screen.key(mut s, false, false, "Escape")
-    assert s.query.text == ""
-    assert s.focus is .None
+    provide {
+        std.sys.SystemFs, std.sys.Net.Live, std.sys.Dns.Live,
+        bloodflow.storage.StorageSink.File,
+        std.sys.Clock.Live,
+    } {
+        let live: bloodflow.desktop.PumpLive = bloodflow.desktop.PumpLive.new()
+        defer { bloodflow.desktop.PumpLive.release(move live) }
+        let s: Screen = two_downloads()
+        press(mut s, false, false, "tab", live)
+        press(mut s, false, false, "tab", live)
+        assert s.focus is .Search
+        press(mut s, false, false, "u", live)
+        press(mut s, false, false, "b", live)
+        assert s.query.text == "ub"
+        press(mut s, false, false, "BackSpace", live)
+        assert s.query.text == "u"
+        press(mut s, false, false, "Escape", live)
+        assert s.query.text == ""
+        assert s.focus is .None
+    }
 }
 
 test "a key is dropped while the window does not hold the focus" {
-    let settings: bloodflow.desktop.Settings = bloodflow.desktop.Settings.defaults("downloads")
-    match Screen.open(settings, 1180u64, 760u64) {
-        .None => assert false,
-        .Some(s) => {
-            let intent: bloodflow.window.Intent = Screen.key(mut s, false, false, "tab")
-            assert intent is .Dropped
-            assert s.focus is .None
-        },
+    provide {
+        std.sys.SystemFs, std.sys.Net.Live, std.sys.Dns.Live,
+        bloodflow.storage.StorageSink.File,
+        std.sys.Clock.Live,
+    } {
+        let live: bloodflow.desktop.PumpLive = bloodflow.desktop.PumpLive.new()
+        defer { bloodflow.desktop.PumpLive.release(move live) }
+        let settings: bloodflow.desktop.Settings = bloodflow.desktop.Settings.defaults("downloads")
+        match Screen.open(settings, 1180u64, 760u64) {
+            .None => assert false,
+            .Some(s) => {
+                let intent: bloodflow.window.Intent = press(mut s, false, false, "tab", live)
+                assert intent is .Dropped
+                assert s.focus is .None
+            },
+        }
     }
 }
 
 test "the theme shortcut flips the theme, and flips it back" {
-    let s: Screen = two_downloads()
-    assert s.theme.appearance is bloodflow.ui.Appearance.Light
-    Screen.key(mut s, true, true, "T")
-    assert s.theme.appearance is bloodflow.ui.Appearance.Dark
-    Screen.key(mut s, true, true, "T")
-    assert s.theme.appearance is bloodflow.ui.Appearance.Light
+    provide {
+        std.sys.SystemFs, std.sys.Net.Live, std.sys.Dns.Live,
+        bloodflow.storage.StorageSink.File,
+        std.sys.Clock.Live,
+    } {
+        let live: bloodflow.desktop.PumpLive = bloodflow.desktop.PumpLive.new()
+        defer { bloodflow.desktop.PumpLive.release(move live) }
+        let s: Screen = two_downloads()
+        assert s.theme.appearance is bloodflow.ui.Appearance.Light
+        press(mut s, true, true, "T", live)
+        assert s.theme.appearance is bloodflow.ui.Appearance.Dark
+        press(mut s, true, true, "T", live)
+        assert s.theme.appearance is bloodflow.ui.Appearance.Light
+    }
 }
 
 test "Down and Up move the selection through the shown rows, wrapping at the ends" {
-    let s: Screen = two_downloads()
-    s.selected = .None
-    Screen.key(mut s, false, false, "Down")
-    assert s.selected is .Some(2u64)
-    Screen.key(mut s, false, false, "Down")
-    assert s.selected is .Some(1u64)
-    Screen.key(mut s, false, false, "Up")
-    assert s.selected is .Some(2u64)
-    assert s.details
-    assert s.focus is .List
+    provide {
+        std.sys.SystemFs, std.sys.Net.Live, std.sys.Dns.Live,
+        bloodflow.storage.StorageSink.File,
+        std.sys.Clock.Live,
+    } {
+        let live: bloodflow.desktop.PumpLive = bloodflow.desktop.PumpLive.new()
+        defer { bloodflow.desktop.PumpLive.release(move live) }
+        let s: Screen = two_downloads()
+        s.selected = .None
+        press(mut s, false, false, "Down", live)
+        assert s.selected is .Some(2u64)
+        press(mut s, false, false, "Down", live)
+        assert s.selected is .Some(1u64)
+        press(mut s, false, false, "Up", live)
+        assert s.selected is .Some(2u64)
+        assert s.details
+        assert s.focus is .List
+    }
 }
 
 test "removing the selected download clears the selection and the panel" {
-    let s: Screen = two_downloads()
-    assert s.selected is .Some(1u64)
-    Screen.key(mut s, false, false, "Delete")
-    assert s.selected is .None
-    assert !s.details
-    assert Screen.rows(s).len() == 1u64
+    provide {
+        std.sys.SystemFs, std.sys.Net.Live, std.sys.Dns.Live,
+        bloodflow.storage.StorageSink.File,
+        std.sys.Clock.Live,
+    } {
+        let live: bloodflow.desktop.PumpLive = bloodflow.desktop.PumpLive.new()
+        defer { bloodflow.desktop.PumpLive.release(move live) }
+        let s: Screen = two_downloads()
+        assert s.selected is .Some(1u64)
+        press(mut s, false, false, "Delete", live)
+        assert s.selected is .None
+        assert !s.details
+        assert Screen.rows(s).len() == 1u64
+    }
 }
 
 test "a resize moves the screen and the renderer, and owes a frame" {
-    let s: Screen = two_downloads()
-    let paints: Vec<bloodflow.render.Paint> = Screen.view_paints(s)
-    assert Screen.record_frame(mut s, move paints)
-    assert !s.renderer.dirty
-    let action: bloodflow.window.Action =
-        Screen.signal(mut s, bloodflow.window.Signal.Resize { width: 1024u64, height: 720u64 })
-    assert action is .Redraw
-    assert s.width == 1024u64
-    assert s.height == 720u64
-    assert s.renderer.dirty
-    assert s.renderer.width == 1024u64
+    provide {
+        std.sys.SystemFs, std.sys.Net.Live, std.sys.Dns.Live,
+        bloodflow.storage.StorageSink.File,
+    } {
+        let live: bloodflow.desktop.PumpLive = bloodflow.desktop.PumpLive.new()
+        defer { bloodflow.desktop.PumpLive.release(move live) }
+        let s: Screen = two_downloads()
+        let paints: Vec<bloodflow.render.Paint> = Screen.view_paints(s, live)
+        assert Screen.record_frame(mut s, move paints)
+        assert !s.renderer.dirty
+        let action: bloodflow.window.Action =
+            Screen.signal(mut s, bloodflow.window.Signal.Resize { width: 1024u64, height: 720u64 })
+        assert action is .Redraw
+        assert s.width == 1024u64
+        assert s.height == 720u64
+        assert s.renderer.dirty
+        assert s.renderer.width == 1024u64
+    }
 }
 
 test "an expose owes a frame, and an unchanged frame owes nothing" {
-    let s: Screen = two_downloads()
-    let first: Vec<bloodflow.render.Paint> = Screen.view_paints(s)
-    assert Screen.needs_repaint(s, first)
-    assert Screen.record_frame(mut s, move first)
-    let same: Vec<bloodflow.render.Paint> = Screen.view_paints(s)
-    assert !Screen.needs_repaint(s, same)
-    Screen.signal(mut s, bloodflow.window.Signal.FocusLost)
-    Screen.signal(mut s, bloodflow.window.Signal.FocusGained)
-    let after: Vec<bloodflow.render.Paint> = Screen.view_paints(s)
-    assert !Screen.needs_repaint(s, after)
+    provide {
+        std.sys.SystemFs, std.sys.Net.Live, std.sys.Dns.Live,
+        bloodflow.storage.StorageSink.File,
+    } {
+        let live: bloodflow.desktop.PumpLive = bloodflow.desktop.PumpLive.new()
+        defer { bloodflow.desktop.PumpLive.release(move live) }
+        let s: Screen = two_downloads()
+        let first: Vec<bloodflow.render.Paint> = Screen.view_paints(s, live)
+        assert Screen.needs_repaint(s, first)
+        assert Screen.record_frame(mut s, move first)
+        let same: Vec<bloodflow.render.Paint> = Screen.view_paints(s, live)
+        assert !Screen.needs_repaint(s, same)
+        Screen.signal(mut s, bloodflow.window.Signal.FocusLost)
+        Screen.signal(mut s, bloodflow.window.Signal.FocusGained)
+        let after: Vec<bloodflow.render.Paint> = Screen.view_paints(s, live)
+        assert !Screen.needs_repaint(s, after)
+    }
+}
+
+test "typing in the dialog edits the URL it will add" {
+    provide {
+        std.sys.SystemFs, std.sys.Net.Live, std.sys.Dns.Live,
+        bloodflow.storage.StorageSink.File,
+        std.sys.Clock.Live,
+    } {
+        let live: bloodflow.desktop.PumpLive = bloodflow.desktop.PumpLive.new()
+        defer { bloodflow.desktop.PumpLive.release(move live) }
+        let s: Screen = two_downloads()
+        let l: bloodflow.ui.Layout = bloodflow.ui.Layout.of(1180u64, 760u64)
+        let action: bloodflow.render.Area = bloodflow.render.toolbar_action_area(l)
+        tap(mut s, action.x + 4u64, action.y + 4u64, 1u64)
+        assert s.dialog
+        assert s.dialog_url == ""
+        press(mut s, false, false, "h", live)
+        press(mut s, false, false, "i", live)
+        assert s.dialog_url == "hi"
+        press(mut s, false, false, "BackSpace", live)
+        assert s.dialog_url == "h"
+        press(mut s, false, false, "Escape", live)
+        assert !s.dialog
+        assert s.focus is .None
+    }
+}
+
+test "the dialog's primary button queues the typed URL and selects it" {
+    provide {
+        std.sys.SystemFs, std.sys.Net.Live, std.sys.Dns.Live,
+        bloodflow.storage.StorageSink.File,
+    } {
+        let s: Screen = two_downloads()
+        let l: bloodflow.ui.Layout = bloodflow.ui.Layout.of(1180u64, 760u64)
+        let action: bloodflow.render.Area = bloodflow.render.toolbar_action_area(l)
+        tap(mut s, action.x + 4u64, action.y + 4u64, 1u64)
+        s.dialog_url = "http://example.org/added.bin"
+        let primary: bloodflow.render.Area = bloodflow.render.dialog_primary_area(l)
+        tap(mut s, primary.x + 4u64, primary.y + 4u64, 1u64)
+        assert !s.dialog
+        assert s.dialog_url == ""
+        assert s.dialog_error is .None
+        assert Screen.rows(s).len() == 3u64
+        assert s.selected is .Some(3u64)
+        assert s.details
+        let rows: Vec<bloodflow.ui.Row> = Screen.rows(s)
+        assert rows[2].name == "added.bin"
+        assert rows[2].status is bloodflow.ui.Status.Queued
+    }
+}
+
+/// The same submit through the keyboard: Enter in the dialog is the primary button.
+test "Enter in the dialog submits the URL it holds" {
+    provide {
+        std.sys.SystemFs, std.sys.Net.Live, std.sys.Dns.Live,
+        bloodflow.storage.StorageSink.File,
+        std.sys.Clock.Live,
+    } {
+        let live: bloodflow.desktop.PumpLive = bloodflow.desktop.PumpLive.new()
+        defer { bloodflow.desktop.PumpLive.release(move live) }
+        let s: Screen = two_downloads()
+        let l: bloodflow.ui.Layout = bloodflow.ui.Layout.of(1180u64, 760u64)
+        let action: bloodflow.render.Area = bloodflow.render.toolbar_action_area(l)
+        tap(mut s, action.x + 4u64, action.y + 4u64, 1u64)
+        s.dialog_url = "http://example.org/entered.bin"
+        press(mut s, false, false, "Enter", live)
+        assert !s.dialog
+        assert Screen.rows(s).len() == 3u64
+        assert s.selected is .Some(3u64)
+    }
+}
+
+test "a refused URL keeps the dialog open with the engine's own reason" {
+    provide {
+        std.sys.SystemFs, std.sys.Net.Live, std.sys.Dns.Live,
+        bloodflow.storage.StorageSink.File,
+    } {
+        let s: Screen = two_downloads()
+        let l: bloodflow.ui.Layout = bloodflow.ui.Layout.of(1180u64, 760u64)
+        let action: bloodflow.render.Area = bloodflow.render.toolbar_action_area(l)
+        tap(mut s, action.x + 4u64, action.y + 4u64, 1u64)
+        s.dialog_url = "https://example.org/secure.bin"
+        let primary: bloodflow.render.Area = bloodflow.render.dialog_primary_area(l)
+        tap(mut s, primary.x + 4u64, primary.y + 4u64, 1u64)
+        assert s.dialog
+        assert Screen.rows(s).len() == 2u64
+        let .Some(reason) = s.dialog_error else { assert false }
+        assert reason == "This build has no TLS, so https links cannot be downloaded yet."
+        s.dialog_url = "not a url at all"
+        tap(mut s, primary.x + 4u64, primary.y + 4u64, 1u64)
+        assert s.dialog
+        assert s.dialog_error is .Some
+        assert Screen.rows(s).len() == 2u64
+    }
+}
+
+test "pausing holds a queued download, and Start resumes it without dialling" {
+    provide {
+        std.sys.SystemFs, std.sys.Net.Live, std.sys.Dns.Live,
+        bloodflow.storage.StorageSink.File,
+        std.sys.Clock.Live,
+    } {
+        let live: bloodflow.desktop.PumpLive = bloodflow.desktop.PumpLive.new()
+        defer { bloodflow.desktop.PumpLive.release(move live) }
+        let s: Screen = two_downloads()
+        assert s.selected is .Some(1u64)
+        press(mut s, false, false, "P", live)
+        assert s.controller.entries[0].status is bloodflow.ui.Status.Paused
+        assert bloodflow.desktop.Controller.counts(s.controller).paused == 1u64
+        press(mut s, false, false, "Space", live)
+        assert s.controller.entries[0].status is bloodflow.ui.Status.Queued
+        assert bloodflow.desktop.Controller.counts(s.controller).queued == 2u64
+    }
+}
+
+test "Start with no selection drives the queue through the pump, and a refused dial fails the row" {
+    provide {
+        std.sys.SystemFs, std.sys.Net.Live, std.sys.Dns.Live,
+        bloodflow.storage.StorageSink.File,
+        std.sys.Clock.Live,
+    } {
+        let live: bloodflow.desktop.PumpLive = bloodflow.desktop.PumpLive.new()
+        defer { bloodflow.desktop.PumpLive.release(move live) }
+        let s: Screen = two_downloads()
+        s.controller.entries[0].url = "http://127.0.0.1:9/one.bin"
+        s.controller.entries[1].url = "http://127.0.0.1:9/two.bin"
+        s.selected = .None
+        press(mut s, false, false, "Space", live)
+        assert s.controller.entries[0].status is bloodflow.ui.Status.Failed
+        assert s.controller.entries[1].status is bloodflow.ui.Status.Failed
+        assert s.controller.entries[0].error is .Some
+        assert s.controller.entries[1].error is .Some
+        assert bloodflow.desktop.Controller.counts(s.controller).failed == 2u64
+        assert bloodflow.desktop.Controller.running(s.controller) == 0u64
+    }
+}
+
+test "Retry re-queues a failed download, and Cancel removes a queued one" {
+    provide {
+        std.sys.SystemFs, std.sys.Net.Live, std.sys.Dns.Live,
+        bloodflow.storage.StorageSink.File,
+        std.sys.Clock.Live,
+    } {
+        let live: bloodflow.desktop.PumpLive = bloodflow.desktop.PumpLive.new()
+        defer { bloodflow.desktop.PumpLive.release(move live) }
+        let s: Screen = two_downloads()
+        s.controller.entries[0].status = bloodflow.ui.Status.Failed
+        s.controller.entries[0].error = .Some("the server closed the connection")
+        assert s.selected is .Some(1u64)
+        press(mut s, true, true, "R", live)
+        assert s.controller.entries[0].status is bloodflow.ui.Status.Queued
+        assert s.controller.entries[0].error is .None
+        press(mut s, true, false, ".", live)
+        assert Screen.rows(s).len() == 1u64
+        assert s.selected is .None
+        assert !s.details
+    }
+}
+
+test "removing a finished download asks first, and only deletes on confirmation" {
+    provide {
+        std.sys.SystemFs, std.sys.Net.Live, std.sys.Dns.Live,
+        bloodflow.storage.StorageSink.File,
+        std.sys.Clock.Live,
+    } {
+        let live: bloodflow.desktop.PumpLive = bloodflow.desktop.PumpLive.new()
+        defer { bloodflow.desktop.PumpLive.release(move live) }
+        provide { std.sys.SystemFs, std.sys.SystemEnv } {
+            let room: str = std.path.join(std.sys.temp_dir(), "bloodflow-screen-delete")
+            std.sys.Fs.remove_tree(room.clone())?
+            std.sys.Fs.make_dir_all(room.clone())?
+            defer { let _ = (try std.sys.Fs.remove_tree(room.clone())).ok() }
+            let settings: bloodflow.desktop.Settings = bloodflow.desktop.Settings {
+                directory: room.clone(),
+                max_concurrent: 3u64,
+                theme: bloodflow.ui.Preference.System,
+                notifications: true,
+                conflict: bloodflow.desktop.Conflict.Refuse,
+                shutdown: bloodflow.desktop.ShutdownPolicy.KeepPartials,
+            }
+            let entry: bloodflow.desktop.Entry = bloodflow.desktop.Entry {
+                id: 1u64,
+                url: "http://127.0.0.1:9/done.bin",
+                directory: room.clone(),
+                filename: "done.bin",
+                status: bloodflow.ui.Status.Completed,
+                written: 12u64,
+                expected: .Some(12u64),
+                error: .None,
+                order: 0u64,
+                created_ms: STAMP,
+                completed_ms: .Some(STAMP + 1000u64),
+            }
+            let entries: Vec<bloodflow.desktop.Entry> = Vec.new()
+            entries.push(entry)
+            let s: Screen = match Screen.open_recovered(settings, 1180u64, 760u64, entries) {
+                .None => {
+                    assert false
+                    focused_screen()
+                },
+                .Some(opened) => {
+                    Screen.signal(mut opened, bloodflow.window.Signal.Create)
+                    Screen.signal(mut opened, bloodflow.window.Signal.Show)
+                    Screen.signal(mut opened, bloodflow.window.Signal.FocusGained)
+                    opened
+                },
+            }
+            s.selected = .Some(1u64)
+            let published: str = std.path.join(room.clone(), "done.bin")
+            let payload: [u8] = "twelve bytes"
+            let staged: bool = try {
+                bloodflow.disk.create_empty(published.clone())?
+                let _ = bloodflow.disk.append_bytes(published.clone(), payload)?
+                true
+            } catch {
+                err => {
+                    let detail: str = bloodflow.disk.DiskError.text(err)
+                    assert detail.len > 0u64
+                    false
+                }
+            }
+            assert staged
+            let l: bloodflow.ui.Layout = bloodflow.ui.Layout.of(1180u64, 760u64)
+
+            // Asking first: Delete opens the confirmation, and the row and the file both survive it.
+            press(mut s, false, false, "Delete", live)
+            assert s.dialog
+            assert s.confirm_delete is .Some(1u64)
+            assert Screen.rows(s).len() == 1u64
+            assert std.sys.Fs.exists(published.clone())?
+
+            // Saying no: the secondary button closes the question and deletes nothing.
+            let secondary: bloodflow.render.Area = bloodflow.render.dialog_secondary_area(l)
+            tap(mut s, secondary.x + 4u64, secondary.y + 4u64, 1u64)
+            assert !s.dialog
+            assert s.confirm_delete is .None
+            assert Screen.rows(s).len() == 1u64
+            assert std.sys.Fs.exists(published.clone())?
+
+            // Saying yes: the primary button deletes the published file and removes the row.
+            press(mut s, false, false, "Delete", live)
+            assert s.dialog
+            let primary: bloodflow.render.Area = bloodflow.render.dialog_primary_area(l)
+            tap(mut s, primary.x + 4u64, primary.y + 4u64, 1u64)
+            assert !s.dialog
+            assert Screen.rows(s).len() == 0u64
+            assert s.selected is .None
+            assert !std.sys.Fs.exists(published.clone())?
+        }
+    }
+}
+
+test "rows show the stored bytes the engine recorded, and never an invented speed" {
+    provide {
+        std.sys.SystemFs, std.sys.Net.Live, std.sys.Dns.Live,
+        bloodflow.storage.StorageSink.File,
+    } {
+        let settings: bloodflow.desktop.Settings = bloodflow.desktop.Settings.defaults("downloads")
+        let entry: bloodflow.desktop.Entry = bloodflow.desktop.Entry {
+            id: 7u64,
+            url: "http://127.0.0.1:9/half.bin",
+            directory: "downloads",
+            filename: "half.bin",
+            status: bloodflow.ui.Status.Downloading,
+            written: 448u64,
+            expected: .Some(896u64),
+            error: .None,
+            order: 0u64,
+            created_ms: STAMP,
+            completed_ms: .None,
+        }
+        let entries: Vec<bloodflow.desktop.Entry> = Vec.new()
+        entries.push(entry)
+        let s: Screen = match Screen.open_recovered(settings, 1180u64, 760u64, entries) {
+            .None => {
+                assert false
+                focused_screen()
+            },
+            .Some(opened) => opened,
+        }
+        let rows: Vec<bloodflow.ui.Row> = Screen.rows(s)
+        assert rows.len() == 1u64
+        assert rows[0].name == "half.bin"
+        assert rows[0].written == 448u64
+        assert rows[0].size == .Some(896u64)
+        assert bloodflow.ui.Row.permille(rows[0]) == .Some(500u64)
+        assert rows[0].speed is .None
+        assert rows[0].status is bloodflow.ui.Status.Downloading
+    }
+}
+
+/// A screen over an empty queue in `room`, at the shell's window size, with the lifecycle driven
+/// to Focused.
+priv fn screen_in(room: str) -> Screen {
+    let settings: bloodflow.desktop.Settings =
+        bloodflow.desktop.Settings.defaults(room)
+    match Screen.open(settings, 1180u64, 760u64) {
+        .None => {
+            assert false
+            focused_screen()
+        },
+        .Some(s) => {
+            Screen.signal(mut s, bloodflow.window.Signal.Create)
+            Screen.signal(mut s, bloodflow.window.Signal.Show)
+            Screen.signal(mut s, bloodflow.window.Signal.FocusGained)
+            s
+        },
+    }
+}
+
+/// A loopback listener on an ephemeral port, or nothing when the bind fails.
+priv fn sc_listen() -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener: std.os.Fd = std.sys.Net.listen(
+        std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 8 },
+    )?
+    let port: u16 = try {
+        let found: u16 = std.sys.Net.local_port(listener)?
+        found
+    } catch {
+        err => {
+            std.sys.Net.close_quiet(move listener)
+            fail err
+        }
+    }
+    (listener, port)
+}
+
+/// The URL for `path` on the loopback `port`.
+priv fn sc_url(port: u16, path: str) -> str {
+    let out: str = std.text.with_capacity(24u64 + path.len)
+    out.push("http://127.0.0.1:")
+    std.text.push_u64(mut out, port.to_u64())
+    out.push(path)
+    out
+}
+
+/// The bytes the peer has sent so far, read until the peer goes quiet: the request, counted
+/// rather than kept.
+priv fn sc_drain(peer: std.os.Fd) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    let seen: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    let total: u64 = 0u64
+    let rounds: u64 = 0u64
+    let done: bool = false
+    while !done && rounds < 8u64 {
+        let arrived: u64 = std.sys.Net.recv_upto(peer, mut seen, 1024u64)?
+        total = total + arrived
+        rounds = rounds + 1u64
+        if arrived < 1024u64 {
+            done = true
+        }
+    }
+    total
+}
+
+/// A deterministic payload of exactly `length` bytes: the alphabet and digits, repeated.
+priv fn sc_payload_of(length: u64) -> str {
+    let letters: str = "abcdefghijklmnopqrstuvwxyz0123456789"
+    let out: str = std.text.with_capacity(length)
+    let i: u64 = 0u64
+    while i < length {
+        let at: u64 = i % letters.len
+        out.push(letters[at..at + 1u64].clone())
+        i = i + 1u64
+    }
+    out
+}
+
+/// The head of a `200` for `total` bytes, without the body: the split point of a slow response.
+priv fn sc_head_for(total: u64) -> str {
+    let out: str = std.text.with_capacity(96u64)
+    out.push("HTTP/1.1 200 OK\r\nContent-Length: ")
+    std.text.push_u64(mut out, total)
+    out.push("\r\nContent-Type: application/octet-stream\r\n\r\n")
+    out
+}
+
+/// Sends `response` to `peer` in two halves, `delay_ms` apart, then closes the peer.
+priv fn sc_send_slow(
+    move peer: std.os.Fd,
+    response: str,
+    split_at: u64,
+    delay_ms: u64,
+) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let sent: bool = try {
+        let _counted: u64 = sc_drain(peer)?
+        let first: [u8] = std.bytes.of_str(response[0u64..split_at].clone())
+        let rest: [u8] = std.bytes.of_str(response[split_at..response.len].clone())
+        std.sys.Net.send(peer, first)?
+        std.time.sleep(std.time.nanos(delay_ms * 1_000_000u64))
+        std.sys.Net.send(peer, rest)?
+        std.sys.Net.shutdown_write(peer)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    std.sys.Net.close_quiet(move peer)
+    sent
+}
+
+/// Accepts one peer on `listener`, or nothing when the accept fails.
+priv fn sc_accept(listener: std.os.Fd) -> Option<std.os.Fd> needs { std.sys.Net } {
+    let peer: std.Result<std.os.Fd, std.sys.IoError> = try {
+        std.Result.Ok { value: std.sys.Net.accept(listener)? }
+    } catch {
+        err => std.Result.Err { error: err },
+    }
+    match peer {
+        .Ok { value } => .Some(value),
+        .Err { .. } => .None,
+    }
+}
+
+/// Serves one response in two halves, `delay_ms` apart, on an ephemeral port.
+priv fn sc_serve_slow(
+    port_out: std.sync.Channel<u64>,
+    response: str,
+    split_at: u64,
+    delay_ms: u64,
+) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let served: bool = try {
+        let (listener, port) = sc_listen()?
+        let _sent = port_out.send(port.to_u64())
+        let peer: Option<std.os.Fd> = sc_accept(listener)
+        match peer {
+            .None => {
+                std.sys.Net.close_quiet(move listener)
+                false
+            }
+            .Some(value) => {
+                let sent: bool = sc_send_slow(move value, response, split_at, delay_ms)
+                std.sys.Net.close_quiet(move listener)
+                sent
+            }
+        }
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    served
+}
+
+/// The port the forked server sent back, or zero when the server never answered.
+priv fn sc_port(port_out: std.sync.Channel<u64>) -> u16 {
+    let port: u16 = try {
+        port_out.recv()?.to_u16()
+    } catch {
+        std.sync.ChannelClosed { .. } => 0u16,
+    }
+    port
+}
+
+test "a row shows measured speed and ETA while its transfer is on the wire" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Live,
+        std.sys.Clock.Live, bloodflow.storage.StorageSink.File, std.tasks.PoolTasks,
+    } {
+        let room: str = std.path.join(std.sys.temp_dir(), "bloodflow-screen-live")
+        std.sys.Fs.remove_tree(room.clone())?
+        std.sys.Fs.make_dir_all(room.clone())?
+        defer { let _ = (try std.sys.Fs.remove_tree(room.clone())).ok() }
+        let payload: str = sc_payload_of(20_000u64)
+        let head: str = sc_head_for(20_000u64)
+        let response: str = "${head}${payload}"
+        let split_at: u64 = head.len + 8192u64
+        let live: bloodflow.desktop.PumpLive = bloodflow.desktop.PumpLive.new()
+        defer { bloodflow.desktop.PumpLive.release(move live) }
+        let port_out: std.sync.Channel<u64> = std.sync.Channel.new(1u64)
+        scope {
+            let server = fork { sc_serve_slow(port_out, response, split_at, 1_000u64) }
+            let port: u16 = sc_port(port_out)
+            let s: Screen = screen_in(room.clone())
+            let id: u64 = match bloodflow.desktop.Controller.add(
+                s.controller, sc_url(port, "/payload.bin"), STAMP,
+            ) {
+                .Queued { id, controller } => {
+                    s.controller = controller
+                    s.selected = .Some(id)
+                    id
+                },
+                .Refused { .. } => {
+                    assert false
+                    0u64
+                },
+            }
+            // The pump runs on a clone of the screen's controller, so the screen's own rows
+            // stay the stored truth while the transfer runs — the live numbers the view
+            // shows come from the handle alone.
+            let pump_controller: bloodflow.desktop.Controller = s.controller.clone()
+            let pump = fork {
+                let started: bloodflow.desktop.PumpStarted =
+                    match bloodflow.desktop.Pump.begin_next(pump_controller) {
+                        .None => assert false,
+                        .Some(next) => next,
+                    }
+                bloodflow.desktop.Pump.finish(
+                    started.controller, started.id, started.begun, STAMP + 1000u64, live,
+                )
+            }
+            // 300 ms in, the first 8 KiB window is stored and the rest has not arrived.
+            std.time.sleep(std.time.nanos(300_000_000u64))
+            let view: bloodflow.render.View = Screen.view(s, live)
+            assert view.rows.len() == 1u64
+            assert view.rows[0].written == 8192u64
+            assert view.rows[0].size == .Some(20_000u64)
+            match view.rows[0].speed {
+                .Some(rate) => assert rate > 0u64,
+                .None => assert false,
+            }
+            assert bloodflow.ui.Row.eta_seconds(view.rows[0]) is .Some
+            // The stored row is untouched: no invented speed, no bytes the engine did not
+            // record.
+            assert Screen.rows(s)[0].written == 0u64
+            assert Screen.rows(s)[0].speed is .None
+            let finished: bloodflow.desktop.PumpFinished = std.tasks.Task.join_ok(move pump)
+            assert finished.result.progress.written == 20_000u64
+            assert finished.controller.entries[0].status is bloodflow.ui.Status.Completed
+            assert std.tasks.Task.join_ok(move server)
+            assert id == 1u64
+        }
+        std.sync.Channel.release(move port_out)
+        let file: str = std.path.join(room.clone(), "payload.bin")
+        assert std.sys.Fs.read_text(file)? == payload
+    }
 }

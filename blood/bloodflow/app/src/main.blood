@@ -9,11 +9,19 @@ namespace bloodflow.app;
 /// in instead of pretending to transfer anything. `bloodflow.conformance` runs the same lifecycle
 /// with the deterministic fixture, so the provider path is exercised before Phase 2.
 ///
+/// The storage sink is provided here, so `Controller.start` / `complete` work from a binary
+/// built on this program: the file the engine writes is a real file. The download engine
+/// provider is still the next step — `Session.init_engine` is the slot it plugs into, once a
+/// `DownloadEngine` layer exists to initialize — and until then this program says so.
+///
 /// This is a program root, and nothing else in the workspace depends on it: that is what lets the
 /// `provide` below wire host layers. Everything shared with the conformance program lives in
 /// `bloodflow.session`.
 pub fn main() -> u8 {
-    provide { std.sys.SystemStdio, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide {
+        std.sys.SystemStdio, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live,
+        bloodflow.storage.StorageSink.File,
+    } {
         run_foundation()
     }
 }
@@ -22,7 +30,7 @@ pub fn main() -> u8 {
 ///
 /// A definition may not declare a need and satisfy it itself, so the log sink is opened here and
 /// the lifecycle is a separate definition that declares `std.Log` among its needs.
-pub fn run_foundation() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+pub fn run_foundation() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let stamp: u64 = bloodflow.runtime.now_ms()
     let loaded: Option<bloodflow.config.Config> = try {
         .Some(bloodflow.config.from_env(bloodflow.config.Config.default())?)
@@ -40,14 +48,72 @@ pub fn run_foundation() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Stdio 
         return bloodflow.session.EXIT_CONFIG
     }
 
+    let settings: bloodflow.desktop.Settings = load_settings(config)
+    let setting_issues = bloodflow.desktop.Settings.issues(settings)
+    if !setting_issues.is_empty() {
+        let first: bloodflow.desktop.SettingIssue = setting_issues[0].clone()
+        std.sys.Stdio.eprintln(
+            "bloodflow: settings=invalid key=${first.key} detail=${first.detail}",
+        )
+        return bloodflow.session.EXIT_CONFIG
+    }
+
     let code: u8 = provide { bloodflow.runtime.Stderr(config.logging) } {
-        foundation_app(config, stamp)
+        foundation_app(config, stamp, settings)
     }
     code
 }
 
+/// The settings from the settings file, or the defaults when there is no file to read.
+///
+/// The defaults come from the configuration, the way the shell's do: the configured download
+/// directory, or the `Downloads` folder under `HOME`; the configured concurrency, clamped to
+/// what the application accepts; the shutdown policy from the configuration's delete-on-cancel.
+/// A file that cannot be read is defaults, not a failed start-up — preferences must not fail a
+/// bootstrap — and whether a file was found is reported on the trace, so defaults are never
+/// silent.
+priv fn load_settings(config: bloodflow.config.Config) -> bloodflow.desktop.Settings
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let home: str = match std.sys.Env.var("HOME") {
+        .Some(value) => value,
+        .None => "",
+    }
+    let directory: str = bloodflow.desktop.Settings.default_directory(
+        home, config.downloads.default_directory,
+    )
+    let fallback: bloodflow.desktop.Settings =
+        bloodflow.desktop.Settings.defaults(directory)
+    fallback.max_concurrent =
+        bloodflow.desktop.Settings.clamp_concurrent(config.downloads.max_concurrent_downloads)
+    fallback.shutdown = if config.downloads.delete_temp_on_cancel {
+        bloodflow.desktop.ShutdownPolicy.DiscardPartials
+    } else {
+        bloodflow.desktop.ShutdownPolicy.KeepPartials
+    }
+    let path: str = bloodflow.desktop.Settings.path(home)
+    let found: bool = try {
+        bloodflow.disk.exists(path.clone())?
+    } catch {
+        err => {
+            let detail: str = bloodflow.disk.DiskError.text(err)
+            std.sys.Stdio.eprintln("bloodflow: settings=unreadable reason=${detail}")
+            false
+        }
+    }
+    if found {
+        std.sys.Stdio.eprintln("bloodflow: settings=file path=${path}")
+    } else {
+        std.sys.Stdio.eprintln("bloodflow: settings=defaults")
+    }
+    bloodflow.desktop.Settings.load_if_present(path, fallback)
+}
+
 /// Starts the session, says what this build can and cannot do, and stops it cleanly.
-fn foundation_app(config: bloodflow.config.Config, at_ms: u64) -> u8 needs { std.Log, std.sys.Stdio } {
+fn foundation_app(
+    config: bloodflow.config.Config,
+    at_ms: u64,
+    settings: bloodflow.desktop.Settings,
+) -> u8 needs { std.Log, std.sys.Stdio } {
     let started: Option<bloodflow.session.Session> = try {
         .Some(bloodflow.session.Session.begin(config, at_ms)?)
     } catch {
@@ -62,10 +128,10 @@ fn foundation_app(config: bloodflow.config.Config, at_ms: u64) -> u8 needs { std
         session.ready()
         std.Log.info("no download provider is compiled into this build", [
             .Str("phase", "1"),
-            .Str("next", "phase 2 adds the HTTP provider"),
+            .Str("next", "Session.init_engine plugs the DownloadEngine in once it exists"),
         ])
         std.sys.Stdio.eprintln(
-            "bloodflow: ready app=${config.application.name} provider=none queue=${bloodflow.session.EVENT_QUEUE_CAPACITY}",
+            "bloodflow: ready app=${config.application.name} provider=none storage=file directory=${settings.directory} queue=${bloodflow.session.EVENT_QUEUE_CAPACITY}",
         )
         session.stop()
         std.sys.Stdio.eprintln(

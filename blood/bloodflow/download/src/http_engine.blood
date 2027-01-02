@@ -1,0 +1,837 @@
+/// The HTTP `bloodflow.engine.DownloadEngine`: the contract's provider that transfers real bytes over plain HTTP.
+///
+/// The provider runs a transfer synchronously, on the thread that called `start` or `resume`:
+/// the call returns when the transfer ends, settled as completed, failed, cancelled or paused.
+/// That is the [[bloodflow.engine.DownloadEngine.Memory]] `AutoComplete` precedent, not a worker pool — there is
+/// no thread to join and no second worker for a task that already has one, because the transfer
+/// owns the calling thread until it settles. A `pause` or `cancel` for a running task therefore
+/// sets a flag the transfer observes at the next chunk boundary and answers `Accepted`: the
+/// caller reads `status` for the settlement, exactly as the contract states for an asynchronous
+/// settle. A `shutdown` flags the same way, and settles every task the way the fixture does.
+///
+/// Each attempt is the resumable exchange — `begin_resume` with the config timeouts, then the
+/// chunked finish, so a partial file and its recovery record survive an interruption and the
+/// next attempt, or the next retry, continues from the byte it stopped at. Retries run inside
+/// [[run_with_retries]] on the policy the settings carry. Progress is reported per stored window
+/// by the chunked finish's hooks, so `status` and `statistics` answer from real transferred
+/// bytes and a real clock: the rate and estimate are the sampler's, never invented.
+///
+/// HTTPS is refused at `create`: there is no TLS anywhere in this build, so an `https` source
+/// never reaches the exchange. A completed output is never deleted by `cancel`. Integrity stays
+/// `NotChecked`: no hash is verified in this phase, and a stated `expected_sha256` is not
+/// checked — that is a later phase's work, and this provider does not claim otherwise.
+namespace bloodflow.download;
+
+/// Settings for one HTTP provider: the timeouts and retry budget of one transfer.
+///
+/// The defaults are `bloodflow.config.DownloadsConfig`'s: a 10 second connect timeout, a 5
+/// minute request timeout (recorded, not enforced — the standard library offers no read or
+/// transfer deadline), at most 3 retries, and a 500 ms base backoff that doubles per retry.
+@derive(std.Eq, Copy, Show)
+pub struct HttpSettings {
+    pub connect_timeout_ms: u64 = 10_000,
+    pub request_timeout_ms: u64 = 300_000,
+    pub max_retries: u64 = 3,
+    pub retry_base_delay_ms: u64 = 500,
+}
+
+/// The settings the configuration starts at.
+pub fn HttpSettings.default() -> HttpSettings {
+    let config: bloodflow.config.DownloadsConfig = bloodflow.config.DownloadsConfig {}
+    HttpSettings.from_config(config)
+}
+
+/// The settings `config` states.
+pub fn HttpSettings.from_config(c: bloodflow.config.DownloadsConfig) -> HttpSettings {
+    HttpSettings {
+        connect_timeout_ms: c.connect_timeout_ms,
+        request_timeout_ms: c.request_timeout_ms,
+        max_retries: c.max_retries,
+        retry_base_delay_ms: c.retry_base_delay_ms,
+    }
+}
+
+/// One task as the HTTP provider holds it.
+priv struct HttpTask {
+    priv request: bloodflow.core.CreateRequest,
+    priv state: bloodflow.core.State,
+    priv revision: u64,
+    priv downloaded: u64,
+    priv total: Option<u64>,
+    priv workers: u64,
+    priv retry_count: u64,
+    priv last_accepted: bloodflow.core.RequestId,
+    priv last_error: Option<bloodflow.core.EngineError>,
+    priv integrity: bloodflow.core.IntegrityState,
+    /// The last rate the chunked finish's sampler reported, in bytes per second.
+    priv rate_bps: u64,
+    /// The last estimate the sampler reported, in milliseconds.
+    priv eta_ms: Option<u64>,
+    /// The file name the exchange named for this task, once a transfer has named one.
+    priv filename: Option<str>,
+    /// A `cancel` for a running task asked for it to stop.
+    priv cancel_requested: bool,
+    /// A `pause` for a running task asked for it to stop and checkpoint.
+    priv pause_requested: bool,
+    /// Whether the `cancel` that stopped this task asked for the partial output to be deleted.
+    priv delete_partial: bool,
+}
+
+/// Everything the provider remembers for one `provide { bloodflow.engine.DownloadEngine.Http }` scope.
+priv struct HttpState {
+    priv tasks: Vec<HttpTask>,
+    priv initialized: bool,
+    priv initialize_calls: u64,
+    priv accepting: bool,
+    priv shutdown_requested: bool,
+    priv shutdowns: u64,
+}
+
+/// The provider's empty task table, behind the lock every command uses.
+///
+/// A layer body may only bind a parameter, a closed value, or one direct `fn` call, so the step
+/// that builds the table lives here.
+priv fn http_store() -> std.sync.Mutex<HttpState> {
+    std.sync.Mutex.new<HttpState>(HttpState.empty())
+}
+
+/// An empty provider: initialized nowhere, accepting work, shutting down nothing.
+priv fn HttpState.empty() -> HttpState {
+    let tasks: Vec<HttpTask> = Vec.new()
+    HttpState {
+        tasks,
+        initialized: false,
+        initialize_calls: 0u64,
+        accepting: true,
+        shutdown_requested: false,
+        shutdowns: 0u64,
+    }
+}
+
+/// Records one initialization: counts the call and marks the provider initialized, then reports
+/// the verified HTTP provider. The layer calls this rather than writing the fields itself: the
+/// fields are sealed to this namespace, and the layer body belongs to the contract's.
+priv fn HttpState.note_initialized(mut st: HttpState) -> bloodflow.core.ProviderInfo {
+    st.initialize_calls = st.initialize_calls + 1u64
+    st.initialized = true
+    bloodflow.http.HttpCapabilities.verified().provider_info()
+}
+
+/// A not-found failure naming the task.
+priv fn http_not_found(task_id: bloodflow.core.TaskId) -> bloodflow.core.EngineError {
+    bloodflow.core.EngineError.not_found("task $task_id is not registered with the HTTP provider")
+}
+
+/// The failure a provider reports once it stopped accepting work.
+priv fn http_shutdown() -> bloodflow.core.EngineError {
+    bloodflow.core.EngineError.shutdown("the provider is shutting down and accepts no new work")
+}
+
+/// Where `task_id` sits in the task list, if it is registered at all.
+priv fn HttpState.index_of(state: HttpState, task_id: bloodflow.core.TaskId) -> Option<u64> {
+    for i in 0..state.tasks.len() {
+        if state.tasks[i].request.task_id == task_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// The state of `task_id`, or nothing when it is not registered.
+priv fn HttpState.state_of(state: HttpState, task_id: bloodflow.core.TaskId) -> Option<bloodflow.core.State> {
+    match state.index_of(task_id) {
+        .Some(index) => .Some(state.tasks[index].state),
+        .None => .None,
+    }
+}
+
+/// The request `task_id` was registered with, or nothing when it is not registered.
+priv fn HttpState.request_for(
+    state: HttpState,
+    task_id: bloodflow.core.TaskId,
+) -> Option<bloodflow.core.CreateRequest> {
+    match state.index_of(task_id) {
+        .Some(index) => .Some(state.tasks[index].request.clone()),
+        .None => .None,
+    }
+}
+
+/// The authoritative snapshot of the task at `index`.
+priv fn HttpState.snapshot(state: HttpState, index: u64) -> bloodflow.core.TaskSnapshot {
+    bloodflow.core.TaskSnapshot {
+        task_id: state.tasks[index].request.task_id,
+        state: state.tasks[index].state,
+        revision: state.tasks[index].revision,
+        downloaded_bytes: state.tasks[index].downloaded,
+        total_bytes: state.tasks[index].total,
+        retry_count: state.tasks[index].retry_count,
+        last_error: state.tasks[index].last_error.clone(),
+        integrity: state.tasks[index].integrity,
+    }
+}
+
+/// The statistics the provider can honestly report: byte progress, the live connection, and the
+/// rate and estimate the transfer's own sampler measured — all from real transferred bytes and a
+/// real clock, and zero or absent when no transfer has measured them yet.
+priv fn HttpState.statistics(state: HttpState, index: u64) -> bloodflow.core.Statistics {
+    bloodflow.core.Statistics {
+        task_id: state.tasks[index].request.task_id,
+        revision: state.tasks[index].revision,
+        downloaded_bytes: state.tasks[index].downloaded,
+        download_rate_bps: state.tasks[index].rate_bps,
+        active_connections: state.tasks[index].workers,
+        eta_ms: state.tasks[index].eta_ms,
+    }
+}
+
+/// Registers a task, or explains why it cannot be registered.
+priv fn HttpState.create(mut st: HttpState, request: bloodflow.core.CreateRequest) -> bloodflow.engine.CommandResult {
+    if !st.initialized {
+        return bloodflow.engine.CommandResult.rejected(
+            0u64,
+            .Created,
+            bloodflow.core.EngineError.provider_unavailable("initialize the provider before creating tasks"),
+        )
+    }
+    if !st.accepting {
+        return bloodflow.engine.CommandResult.rejected(0u64, .Created, http_shutdown())
+    }
+    let validated: std.Result<(), bloodflow.core.EngineError> = try {
+        bloodflow.core.CreateRequest.validate(request.clone())?
+        std.Result.Ok { value: () }
+    } catch {
+        err => std.Result.Err { error: err },
+    }
+    match validated {
+        .Err { error } => {
+            return bloodflow.engine.CommandResult.rejected(0u64, .Created, error)
+        }
+        .Ok { .. } => (),
+    }
+    if request.protocol is .Https {
+        // Validation already refuses an `https` URI under the `Http` protocol, and a `Https`
+        // protocol with an `https` URI passes it — so this is the refusal that names the reason:
+        // there is no TLS anywhere in this build, and an HTTPS transfer must never be attempted.
+        return bloodflow.engine.CommandResult.rejected(
+            0u64,
+            .Created,
+            bloodflow.core.EngineError.unsupported_protocol(
+                "https is refused: no verified TLS stack exists in this build",
+            ),
+        )
+    }
+    if request.protocol is .BitTorrent {
+        return bloodflow.engine.CommandResult.rejected(
+            0u64,
+            .Created,
+            bloodflow.core.EngineError.unsupported_protocol(
+                "the HTTP provider does not transfer BitTorrent sources",
+            ),
+        )
+    }
+    let index = st.index_of(request.task_id)
+    match index {
+        .Some(existing) => st.create_existing(existing, request),
+        .None => st.create_new(request),
+    }
+}
+
+/// Whether two requests describe the same immutable transfer.
+///
+/// This mirrors the fixture's predicate in `bloodflow.engine`: the two providers keep their own
+/// copy because the comparison is three field equalities and neither provider may reach into the
+/// other's private helpers.
+priv fn same_transfer(a: bloodflow.core.CreateRequest, b: bloodflow.core.CreateRequest) -> bool {
+    a.protocol == b.protocol && a.source_uri == b.source_uri && a.destination == b.destination
+}
+
+/// A create for a task identifier that is already registered.
+priv fn HttpState.create_existing(
+    state: HttpState,
+    index: u64,
+    request: bloodflow.core.CreateRequest,
+) -> bloodflow.engine.CommandResult {
+    let revision: u64 = state.tasks[index].revision
+    let state_of_task: bloodflow.core.State = state.tasks[index].state
+    if same_transfer(state.tasks[index].request, request) {
+        return bloodflow.engine.CommandResult.already_applied(revision, state_of_task)
+    }
+    bloodflow.engine.CommandResult.rejected(
+        revision,
+        state_of_task,
+        bloodflow.core.EngineError.conflict("the task identifier is registered with different input"),
+    )
+}
+
+/// A create for a task identifier that is new to this provider.
+priv fn HttpState.create_new(
+    mut st: HttpState,
+    request: bloodflow.core.CreateRequest,
+) -> bloodflow.engine.CommandResult {
+    let initial: bloodflow.core.State = request.initial_state()
+    let total: Option<u64> = request.expected_size
+    let last_accepted: bloodflow.core.RequestId = request.request_id
+    st.tasks.push(HttpTask {
+        request: request.clone(),
+        state: initial,
+        revision: 1u64,
+        downloaded: 0u64,
+        total,
+        workers: 0u64,
+        retry_count: 0u64,
+        last_accepted,
+        last_error: .None,
+        integrity: .NotChecked,
+        rate_bps: 0u64,
+        eta_ms: .None,
+        filename: request.filename.clone(),
+        cancel_requested: false,
+        pause_requested: false,
+        delete_partial: false,
+    })
+    bloodflow.engine.CommandResult.applied(1u64, initial)
+}
+
+/// Marks a dormant task running, so the caller may run its transfer. The transfer itself runs
+/// outside the lock, in the layer function, and settles through [[HttpState.settle]].
+priv fn HttpState.start(
+    mut st: HttpState,
+    task_id: bloodflow.core.TaskId,
+    request_id: bloodflow.core.RequestId,
+) -> bloodflow.engine.CommandResult {
+    let .Some(index) = st.index_of(task_id) else {
+        return bloodflow.engine.CommandResult.not_found(http_not_found(task_id))
+    }
+    let revision: u64 = st.tasks[index].revision
+    let current: bloodflow.core.State = st.tasks[index].state
+    let last: bloodflow.core.RequestId = st.tasks[index].last_accepted
+    if last == request_id {
+        return bloodflow.engine.CommandResult.already_applied(revision, current)
+    }
+    if current is .Running || current is .Initializing {
+        // A worker already owns this task; a fresh request must not add a second one.
+        return bloodflow.engine.CommandResult.already_applied(revision, current)
+    }
+    if !current.allows(.Start) {
+        return bloodflow.engine.CommandResult.rejected(
+            revision,
+            current,
+            bloodflow.core.EngineError.invalid_state("start needs a created or queued task"),
+        )
+    }
+    if !st.accepting {
+        return bloodflow.engine.CommandResult.rejected(revision, current, http_shutdown())
+    }
+    st.tasks[index].last_accepted = request_id
+    st.tasks[index].state = .Running
+    st.tasks[index].workers = 1u64
+    st.tasks[index].revision = revision + 1u64
+    bloodflow.engine.CommandResult.applied(revision + 1u64, .Running)
+}
+
+/// Asks a running task to stop and checkpoint.
+///
+/// The transfer runs synchronously on the thread that started it, so this command cannot settle
+/// the pause itself: it sets the flag the transfer observes at the next chunk boundary and
+/// answers `Accepted`, and the transfer settles as paused. A task that is already paused is
+/// already what this command asks for.
+priv fn HttpState.pause(
+    mut st: HttpState,
+    task_id: bloodflow.core.TaskId,
+    request_id: bloodflow.core.RequestId,
+    deadline_ms: u64,
+) -> bloodflow.engine.CommandResult {
+    let _ = deadline_ms
+    let .Some(index) = st.index_of(task_id) else {
+        return bloodflow.engine.CommandResult.not_found(http_not_found(task_id))
+    }
+    let revision: u64 = st.tasks[index].revision
+    let current: bloodflow.core.State = st.tasks[index].state
+    let last: bloodflow.core.RequestId = st.tasks[index].last_accepted
+    if last == request_id || current is .Paused {
+        return bloodflow.engine.CommandResult.already_applied(revision, current)
+    }
+    if !(current is .Running || current is .Initializing) {
+        return bloodflow.engine.CommandResult.rejected(
+            revision,
+            current,
+            bloodflow.core.EngineError.invalid_state("pause needs a running task"),
+        )
+    }
+    st.tasks[index].last_accepted = request_id
+    st.tasks[index].pause_requested = true
+    st.tasks[index].revision = revision + 1u64
+    bloodflow.engine.CommandResult.accepted(revision + 1u64, current)
+}
+
+/// Whether the task's recorded failure may be retried.
+priv fn HttpState.is_retryable(state: HttpState, index: u64) -> bool {
+    if state.tasks[index].last_error is .Some(e) {
+        return e.is_retryable()
+    }
+    false
+}
+
+/// Marks a paused or failed task running, so the caller may run its transfer.
+priv fn HttpState.resume(
+    mut st: HttpState,
+    task_id: bloodflow.core.TaskId,
+    request_id: bloodflow.core.RequestId,
+) -> bloodflow.engine.CommandResult {
+    let .Some(index) = st.index_of(task_id) else {
+        return bloodflow.engine.CommandResult.not_found(http_not_found(task_id))
+    }
+    let revision: u64 = st.tasks[index].revision
+    let current: bloodflow.core.State = st.tasks[index].state
+    let last: bloodflow.core.RequestId = st.tasks[index].last_accepted
+    if last == request_id {
+        return bloodflow.engine.CommandResult.already_applied(revision, current)
+    }
+    if current is .Running || current is .Initializing {
+        return bloodflow.engine.CommandResult.already_applied(revision, current)
+    }
+    if current is .Failed {
+        if !st.is_retryable(index) {
+            return bloodflow.engine.CommandResult.rejected(
+                revision,
+                current,
+                bloodflow.core.EngineError.invalid_state("the recorded failure is not retryable"),
+            )
+        }
+        st.tasks[index].last_error = .None
+    } else if !(current is .Paused) {
+        return bloodflow.engine.CommandResult.rejected(
+            revision,
+            current,
+            bloodflow.core.EngineError.invalid_state("resume needs a paused or failed task"),
+        )
+    }
+    if !st.accepting {
+        return bloodflow.engine.CommandResult.rejected(revision, current, http_shutdown())
+    }
+    st.tasks[index].last_accepted = request_id
+    st.tasks[index].state = .Running
+    st.tasks[index].workers = 1u64
+    st.tasks[index].revision = revision + 1u64
+    bloodflow.engine.CommandResult.applied(revision + 1u64, .Running)
+}
+
+/// Cancels a task and applies the partial-output policy.
+///
+/// A task that is not running settles as cancelled at once. A running task cannot be settled by
+/// this command — its transfer owns the thread that started it — so the command sets the flag
+/// the transfer observes at the next chunk boundary, records whether the partial output is to
+/// be deleted, and answers `Accepted`. A completed output is never deleted by `cancel`.
+priv fn HttpState.cancel(
+    mut st: HttpState,
+    task_id: bloodflow.core.TaskId,
+    request_id: bloodflow.core.RequestId,
+    delete_partial: bool,
+) -> bloodflow.engine.CommandResult {
+    let .Some(index) = st.index_of(task_id) else {
+        return bloodflow.engine.CommandResult.not_found(http_not_found(task_id))
+    }
+    let revision: u64 = st.tasks[index].revision
+    let current: bloodflow.core.State = st.tasks[index].state
+    let last: bloodflow.core.RequestId = st.tasks[index].last_accepted
+    if last == request_id || current is .Cancelled {
+        return bloodflow.engine.CommandResult.already_applied(revision, current)
+    }
+    if current is .Completed {
+        return bloodflow.engine.CommandResult.rejected(
+            revision,
+            current,
+            bloodflow.core.EngineError.invalid_state("a completed output is never deleted by cancel"),
+        )
+    }
+    if !current.allows(.Cancel) {
+        return bloodflow.engine.CommandResult.rejected(
+            revision,
+            current,
+            bloodflow.core.EngineError.invalid_state("cancel needs a task that has not finished"),
+        )
+    }
+    st.tasks[index].last_accepted = request_id
+    st.tasks[index].delete_partial = delete_partial
+    if current is .Running || current is .Initializing {
+        st.tasks[index].cancel_requested = true
+        st.tasks[index].revision = revision + 1u64
+        return bloodflow.engine.CommandResult.accepted(revision + 1u64, current)
+    }
+    st.tasks[index].state = .Cancelled
+    st.tasks[index].workers = 0u64
+    st.tasks[index].revision = revision + 1u64
+    bloodflow.engine.CommandResult.applied(revision + 1u64, .Cancelled)
+}
+
+/// Settles a task with the outcome of the transfer the caller just ran.
+///
+/// The state is the outcome's: completed, cancelled, paused, or failed for anything else. The
+/// failure is the attempt's own error, carried only when the task failed — a cancelled or paused
+/// task carries none. The retry count grows by the retries the run spent: every attempt of a
+/// resume of a failed task, or the retries beyond the first attempt of a fresh start. The rate
+/// and estimate are the last the hooks reported; a run that stored no window measured nothing,
+/// so they fall back to zero and absent rather than carrying a previous run's numbers.
+priv fn HttpState.settle(
+    mut st: HttpState,
+    task_id: bloodflow.core.TaskId,
+    move run: RetryRun,
+    retries_spent: u64,
+) -> bloodflow.engine.CommandResult {
+    let .Some(index) = st.index_of(task_id) else {
+        return bloodflow.engine.CommandResult.not_found(http_not_found(task_id))
+    }
+    let result: DownloadResult = run.result
+    let state: bloodflow.core.State = match result.outcome {
+        .Completed => .Completed,
+        .Cancelled => .Cancelled,
+        .Paused => .Paused,
+        _ => .Failed,
+    }
+    let revision: u64 = st.tasks[index].revision + 1u64
+    st.tasks[index].state = state
+    st.tasks[index].downloaded = result.progress.written
+    st.tasks[index].workers = 0u64
+    st.tasks[index].retry_count = st.tasks[index].retry_count + retries_spent
+    st.tasks[index].revision = revision
+    st.tasks[index].cancel_requested = false
+    st.tasks[index].pause_requested = false
+    if result.filename is .Some(name) {
+        st.tasks[index].filename = .Some(name.clone())
+    }
+    if result.chunks == 0u64 {
+        st.tasks[index].rate_bps = 0u64
+        st.tasks[index].eta_ms = .None
+    }
+    if state is .Failed {
+        st.tasks[index].last_error = result.error
+    } else {
+        st.tasks[index].last_error = .None
+    }
+    bloodflow.engine.CommandResult.applied(revision, state)
+}
+
+/// Stops accepting work and settles every task, once per task.
+///
+/// A running transfer is flagged first, so it pauses at the next chunk boundary and checkpoints
+/// the partial it holds; this function reports it checkpointed on that promise. A synchronous
+/// transfer has no worker to join — in single-threaded use no task is running when shutdown is
+/// called, and the flag is what covers the case where another thread started one.
+priv fn HttpState.settle_shutdown(mut st: HttpState, mode: bloodflow.engine.ShutdownMode) -> bloodflow.engine.ShutdownReport {
+    st.shutdown_requested = true
+    st.accepting = false
+    st.shutdowns = st.shutdowns + 1u64
+    let report = bloodflow.engine.ShutdownReport.empty()
+    for i in 0..st.tasks.len() {
+        let task_id: bloodflow.core.TaskId = st.tasks[i].request.task_id
+        let current: bloodflow.core.State = st.tasks[i].state
+        let settlement: bloodflow.engine.Settlement = if current is .Completed {
+            .Completed
+        } else if current is .Cancelled {
+            .Cancelled
+        } else if current is .Failed && mode is .Graceful {
+            .Failed
+        } else if mode is .Abort {
+            st.tasks[i].state = .Cancelled
+            st.tasks[i].workers = 0u64
+            st.tasks[i].revision = st.tasks[i].revision + 1u64
+            .Cancelled
+        } else {
+            st.tasks[i].state = .Paused
+            st.tasks[i].workers = 0u64
+            st.tasks[i].revision = st.tasks[i].revision + 1u64
+            .Checkpointed
+        }
+        report.push(task_id, settlement)
+    }
+    report.stopped_accepting = true
+    report
+}
+
+/// The metadata a retry run decides on, built from the request that registered the task.
+priv fn metadata_for(request: bloodflow.core.CreateRequest) -> bloodflow.http.DownloadMetadata {
+    bloodflow.http.DownloadMetadata {
+        task_id: request.task_id,
+        display_name: match request.filename {
+            .Some(name) => name.clone(),
+            .None => request.source_uri.clone(),
+        },
+        request: bloodflow.http.HttpRequest {
+            protocol: .Http,
+            source_uri: request.source_uri.clone(),
+            destination: bloodflow.http.Destination {
+                directory: request.destination.clone(),
+                filename: request.filename.clone(),
+            },
+            expected_length: request.expected_size,
+        },
+    }
+}
+
+/// Deletes the partial file and recovery record a cancelled transfer named, quietly when there
+/// is nothing to delete: a cancel that asked for the partial to go must leave no staging file
+/// and no record behind.
+fn delete_partial_output(directory: str, filename: str) needs { std.sys.Fs } {
+    bloodflow.disk.remove_quiet(std.path.join(
+        directory.clone(), bloodflow.disk.staging_name(filename.clone()),
+    ))
+    discard(std.path.join(
+        directory, record_name(filename),
+    ))
+}
+
+/// Runs one transfer for `task_id`, outside any lock, and returns what it cost.
+///
+/// Each attempt is the resumable exchange with the settings' timeouts, streaming in windows
+/// through the chunked finish. The progress hook records each stored window's bytes, rate and
+/// estimate on the task; the stop hook reads the flags `pause`, `cancel` and `shutdown` set, and
+/// a stop the caller asked for ends the transfer at the next window. A cancelled transfer whose
+/// cancel asked for the partial to go has its staging file and recovery record deleted here,
+/// before the caller settles the task.
+fn run_transfer(
+    store: std.sync.Mutex<HttpState>,
+    task_id: bloodflow.core.TaskId,
+    request: bloodflow.core.CreateRequest,
+    settings: HttpSettings,
+) -> RetryRun needs {
+    std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, bloodflow.storage.StorageSink,
+} {
+    let metadata: bloodflow.http.DownloadMetadata = metadata_for(request.clone())
+    let policy: bloodflow.http.RetryPolicy =
+        bloodflow.http.RetryPolicy.at_most(settings.max_retries)
+    let run: RetryRun = run_with_retries(
+        policy,
+        metadata,
+        settings.retry_base_delay_ms,
+        || -> DownloadResult {
+            let begun = begin_resume_with_timeouts(
+                request.source_uri.clone(),
+                bloodflow.http.Destination {
+                    directory: request.destination.clone(),
+                    filename: request.filename.clone(),
+                },
+                bloodflow.storage.OverwritePolicy.Refuse,
+                bloodflow.wire.Limits.standard(),
+                default_window(),
+                settings.connect_timeout_ms,
+                settings.request_timeout_ms,
+            )
+            let result: DownloadResult = finish_resume_chunked(
+                begun,
+                |p: ChunkProgress| {
+                    std.sync.Mutex.with<HttpState, ()>(store, |mut st: HttpState| {
+                        match st.index_of(task_id) {
+                            .Some(index) => {
+                                st.tasks[index].downloaded = p.written
+                                st.tasks[index].rate_bps = p.rate_bps
+                                st.tasks[index].eta_ms = p.eta_ms
+                                st.tasks[index].revision = st.tasks[index].revision + 1u64
+                            }
+                            .None => (),
+                        }
+                    })
+                },
+                |_p: ChunkProgress| -> PumpDecision {
+                    std.sync.Mutex.with<HttpState, PumpDecision>(
+                        store,
+                        |mut st: HttpState| -> PumpDecision {
+                            match st.index_of(task_id) {
+                                .Some(index) => {
+                                    if st.tasks[index].cancel_requested {
+                                        .Cancel
+                                    } else if st.tasks[index].pause_requested
+                                        || st.shutdown_requested {
+                                        .Pause
+                                    } else {
+                                        .Continue
+                                    }
+                                }
+                                .None => .Cancel,
+                            }
+                        },
+                    )
+                },
+            )
+            // The name the exchange used, recorded on the task while it is still known: a
+            // later attempt may fail before naming anything, and the task must still know
+            // which partial file its cancel is asked to delete.
+            match result.filename {
+                .Some(name) => {
+                    std.sync.Mutex.with<HttpState, ()>(store, |mut st: HttpState| {
+                        match st.index_of(task_id) {
+                            .Some(index) => {
+                                st.tasks[index].filename = .Some(name.clone())
+                            }
+                            .None => (),
+                        }
+                    })
+                }
+                .None => (),
+            }
+            result
+        },
+    )
+    if run.result.outcome is .Cancelled {
+        let delete: bool = std.sync.Mutex.with<HttpState, bool>(store, |mut st: HttpState| -> bool {
+            match st.index_of(task_id) {
+                .Some(index) => st.tasks[index].delete_partial,
+                .None => false,
+            }
+        })
+        if delete {
+            let named: Option<(str, Option<str>)> = std.sync.Mutex.with<HttpState, Option<(str, Option<str>)>>(store, |mut st: HttpState| -> Option<(str, Option<str>)> {
+                match st.index_of(task_id) {
+                    .Some(index) => .Some((
+                        st.tasks[index].request.destination.clone(),
+                        st.tasks[index].filename.clone(),
+                    )),
+                    .None => .None,
+                }
+            })
+            match named {
+                .Some((directory, .Some(name))) => delete_partial_output(directory, name),
+                _ => (),
+            }
+        }
+    }
+    run
+}
+
+/// The HTTP provider: one `provide { bloodflow.engine.DownloadEngine.Http }` block owns one task table, released
+/// when the block ends.
+///
+/// The table sits behind a `std.sync.Mutex`, so every command sees one consistent view, but no
+/// command holds the lock while a transfer runs: `start` and `resume` mark the task running,
+/// release the lock, run the transfer, and settle it — which is what lets the transfer's own
+/// hooks update progress and observe a pause or cancel without deadlocking on the lock that
+/// marked the task running.
+pub layer bloodflow.engine.DownloadEngine.Http(settings: HttpSettings): bloodflow.engine.DownloadEngine needs {
+    std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, bloodflow.storage.StorageSink,
+} {
+    let store: std.sync.Mutex<HttpState> = http_store()
+
+    // --- bloodflow.engine.DownloadEngine ---
+
+    fn initialize() -> bloodflow.core.ProviderInfo fails { bloodflow.core.EngineError } {
+        std.sync.Mutex.with<HttpState, bloodflow.core.ProviderInfo>(store, |mut st: HttpState| -> bloodflow.core.ProviderInfo {
+            st.note_initialized()
+        })
+    }
+
+    fn create_download(request: bloodflow.core.CreateRequest) -> bloodflow.engine.CommandResult {
+        std.sync.Mutex.with<HttpState, bloodflow.engine.CommandResult>(store, |mut st: HttpState| -> bloodflow.engine.CommandResult {
+            st.create(request)
+        })
+    }
+
+    fn start(task_id: bloodflow.core.TaskId, request_id: bloodflow.core.RequestId) -> bloodflow.engine.CommandResult {
+        let marked: bloodflow.engine.CommandResult = std.sync.Mutex.with<HttpState, bloodflow.engine.CommandResult>(store, |mut st: HttpState| -> bloodflow.engine.CommandResult {
+            st.start(task_id, request_id)
+        })
+        if !(marked.outcome is .Applied) {
+            return marked
+        }
+        let found: Option<bloodflow.core.CreateRequest> = std.sync.Mutex.with<HttpState, Option<bloodflow.core.CreateRequest>>(store, |mut st: HttpState| -> Option<bloodflow.core.CreateRequest> {
+            st.request_for(task_id)
+        })
+        let .Some(request) = found else {
+            return bloodflow.engine.CommandResult.not_found(http_not_found(task_id))
+        }
+        let run: RetryRun = run_transfer(store, task_id, request, settings)
+        let spent: u64 = run.retried
+        std.sync.Mutex.with<HttpState, bloodflow.engine.CommandResult>(store, |mut st: HttpState| -> bloodflow.engine.CommandResult {
+            st.settle(task_id, move run, spent)
+        })
+    }
+
+    fn pause(
+        task_id: bloodflow.core.TaskId,
+        request_id: bloodflow.core.RequestId,
+        deadline_ms: u64,
+    ) -> bloodflow.engine.CommandResult {
+        std.sync.Mutex.with<HttpState, bloodflow.engine.CommandResult>(store, |mut st: HttpState| -> bloodflow.engine.CommandResult {
+            st.pause(task_id, request_id, deadline_ms)
+        })
+    }
+
+    fn resume(task_id: bloodflow.core.TaskId, request_id: bloodflow.core.RequestId) -> bloodflow.engine.CommandResult {
+        let before: Option<bloodflow.core.State> = std.sync.Mutex.with<HttpState, Option<bloodflow.core.State>>(store, |mut st: HttpState| -> Option<bloodflow.core.State> {
+            st.state_of(task_id)
+        })
+        let marked: bloodflow.engine.CommandResult = std.sync.Mutex.with<HttpState, bloodflow.engine.CommandResult>(store, |mut st: HttpState| -> bloodflow.engine.CommandResult {
+            st.resume(task_id, request_id)
+        })
+        if !(marked.outcome is .Applied) {
+            return marked
+        }
+        let found: Option<bloodflow.core.CreateRequest> = std.sync.Mutex.with<HttpState, Option<bloodflow.core.CreateRequest>>(store, |mut st: HttpState| -> Option<bloodflow.core.CreateRequest> {
+            st.request_for(task_id)
+        })
+        let .Some(request) = found else {
+            return bloodflow.engine.CommandResult.not_found(http_not_found(task_id))
+        }
+        let run: RetryRun = run_transfer(store, task_id, request, settings)
+        // A resume of a failed task retries it once per attempt the run spent; any other resume
+        // counts only the retries beyond its first attempt.
+        let spent: u64 = if before is .Some(.Failed) { run.attempts } else { run.retried }
+        std.sync.Mutex.with<HttpState, bloodflow.engine.CommandResult>(store, |mut st: HttpState| -> bloodflow.engine.CommandResult {
+            st.settle(task_id, move run, spent)
+        })
+    }
+
+    fn cancel(
+        task_id: bloodflow.core.TaskId,
+        request_id: bloodflow.core.RequestId,
+        delete_partial: bool,
+    ) -> bloodflow.engine.CommandResult {
+        let answered: bloodflow.engine.CommandResult = std.sync.Mutex.with<HttpState, bloodflow.engine.CommandResult>(store, |mut st: HttpState| -> bloodflow.engine.CommandResult {
+            st.cancel(task_id, request_id, delete_partial)
+        })
+        if !(answered.outcome is .Applied) || !delete_partial {
+            return answered
+        }
+        // A task cancelled while dormant has no transfer to delete its partial: the partial it
+        // already holds, if any, is deleted here, under the file name the task recorded.
+        let named: Option<(str, Option<str>)> = std.sync.Mutex.with<HttpState, Option<(str, Option<str>)>>(store, |mut st: HttpState| -> Option<(str, Option<str>)> {
+            match st.index_of(task_id) {
+                .Some(index) => .Some((
+                    st.tasks[index].request.destination.clone(),
+                    st.tasks[index].filename.clone(),
+                )),
+                .None => .None,
+            }
+        })
+        match named {
+            .Some((directory, .Some(name))) => delete_partial_output(directory, name),
+            _ => (),
+        }
+        answered
+    }
+
+    fn status(task_id: bloodflow.core.TaskId) -> bloodflow.core.TaskSnapshot fails { bloodflow.core.EngineError } {
+        let found: Option<u64> = std.sync.Mutex.with<HttpState, Option<u64>>(store, |mut st: HttpState| -> Option<u64> {
+            st.index_of(task_id)
+        })
+        let .Some(index) = found else { fail http_not_found(task_id) }
+        std.sync.Mutex.with<HttpState, bloodflow.core.TaskSnapshot>(store, |mut st: HttpState| -> bloodflow.core.TaskSnapshot {
+            st.snapshot(index)
+        })
+    }
+
+    fn statistics(task_id: bloodflow.core.TaskId) -> bloodflow.core.Statistics fails { bloodflow.core.EngineError } {
+        let found: Option<u64> = std.sync.Mutex.with<HttpState, Option<u64>>(store, |mut st: HttpState| -> Option<u64> {
+            st.index_of(task_id)
+        })
+        let .Some(index) = found else { fail http_not_found(task_id) }
+        std.sync.Mutex.with<HttpState, bloodflow.core.Statistics>(store, |mut st: HttpState| -> bloodflow.core.Statistics {
+            st.statistics(index)
+        })
+    }
+
+    fn shutdown(mode: bloodflow.engine.ShutdownMode, deadline_ms: u64) -> bloodflow.engine.ShutdownReport {
+        let _ = deadline_ms
+        std.sync.Mutex.with<HttpState, bloodflow.engine.ShutdownReport>(store, |mut st: HttpState| -> bloodflow.engine.ShutdownReport {
+            st.settle_shutdown(mode)
+        })
+    }
+}

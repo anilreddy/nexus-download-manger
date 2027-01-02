@@ -1,0 +1,185 @@
+/// The queue on disk: entries as queue records, written the way settings are written.
+///
+/// The records themselves are `bloodflow.storage`'s — pure text, no filesystem — and this module
+/// is the part that touches one: staging beside the file, flushing, publishing by rename, and
+/// reading it back. A half-written queue file is not a state the application can start in, for
+/// the same reason a half-written settings file is not: the publish is a rename, so the file is
+/// either the old queue or the new one.
+///
+/// Recovery never stops start-up. A missing file is an empty queue, a file that cannot be read
+/// is one refusal of the whole file, and a record that cannot be trusted is refused while the
+/// records beside it still recover. What comes back is paused, never started: a download that
+/// was moving when the application stopped waits for a person to ask for it again.
+namespace bloodflow.desktop;
+
+/// The most bytes a queue file may hold to be read back: a megabyte of records is a queue of
+/// thousands, and a file past that is refused in part rather than read without a bound.
+priv const QUEUE_READ_LIMIT: u64 = 1048576u64;
+
+/// The path the queue file lives at, under `home`: `$HOME/.config/bloodflow/queue`.
+///
+/// Empty when there is no home to put it under, which is the caller's signal to run without a
+/// persisted queue: the queue is not written into the download directory, where a person would
+/// trip over it.
+pub fn QueueFile.path(home: str) -> str {
+    if home.len == 0u64 {
+        return ""
+    }
+    let config: str = std.path.join(home, ".config")
+    let app: str = std.path.join(config, "bloodflow")
+    std.path.join(app, "queue")
+}
+
+/// The queue record an entry is stored as.
+pub fn QueueRecord.of(e: Entry) -> bloodflow.storage.QueueRecord {
+    bloodflow.storage.QueueRecord {
+        id: e.id,
+        url: e.url.clone(),
+        directory: e.directory.clone(),
+        filename: e.filename.clone(),
+        state: state_of(e.status),
+        expected: e.expected,
+        written: e.written,
+        order: e.order,
+        created_ms: e.created_ms,
+        completed_ms: e.completed_ms,
+        error: match e.error {
+            .None => .None,
+            .Some(detail) => .Some(detail.clone()),
+        },
+    }
+}
+
+/// The entry a stored record is, with its state restored.
+///
+/// A download that was moving when the file was written comes back paused: the queue never
+/// auto-starts, whatever the file says. Everything else comes back as stored — identifier,
+/// order, timestamps, bytes, failure — because a restart must not rewrite what happened.
+pub fn QueueRecord.entry(r: bloodflow.storage.QueueRecord) -> Entry {
+    let state: bloodflow.storage.QueueState = bloodflow.storage.QueueState.restored(r.state)
+    Entry {
+        id: r.id,
+        url: r.url.clone(),
+        directory: r.directory.clone(),
+        filename: r.filename.clone(),
+        status: status_of(state),
+        written: r.written,
+        expected: r.expected,
+        error: match r.error {
+            .None => .None,
+            .Some(detail) => .Some(detail.clone()),
+        },
+        order: r.order,
+        created_ms: r.created_ms,
+        completed_ms: r.completed_ms,
+    }
+}
+
+/// The stored state a queue status is.
+priv fn state_of(s: bloodflow.ui.Status) -> bloodflow.storage.QueueState {
+    match s {
+        .Queued => .Queued,
+        .Downloading => .Downloading,
+        .Paused => .Paused,
+        .Completed => .Completed,
+        .Failed => .Failed,
+    }
+}
+
+/// The queue status a stored state is.
+priv fn status_of(s: bloodflow.storage.QueueState) -> bloodflow.ui.Status {
+    match s {
+        .Queued => bloodflow.ui.Status.Queued,
+        .Downloading => bloodflow.ui.Status.Downloading,
+        .Paused => bloodflow.ui.Status.Paused,
+        .Completed => bloodflow.ui.Status.Completed,
+        .Failed => bloodflow.ui.Status.Failed,
+    }
+}
+
+/// The records of `c`, in queue order.
+priv fn records_of(c: Controller) -> Vec<bloodflow.storage.QueueRecord> {
+    let out: Vec<bloodflow.storage.QueueRecord> = Vec.new()
+    for i in 0..c.entries.len() {
+        out.push(QueueRecord.of(c.entries[i]))
+    }
+    out
+}
+
+/// Writes the controller's entries to `path`, staging beside it and publishing by rename.
+pub fn QueueFile.save(c: Controller, path: str)
+    -> () needs { std.sys.Fs } fails { bloodflow.disk.DiskError } {
+    ensure_parent(path)?
+    let part: str = staging_of(path)
+    bloodflow.disk.remove_quiet(part.clone())
+    bloodflow.disk.create_empty(part.clone())?
+    let payload: [u8] = bloodflow.storage.QueueFile.encode(records_of(c))
+    bloodflow.disk.append_bytes(part.clone(), payload)?
+    bloodflow.disk.flush_file(part.clone())?
+    bloodflow.disk.publish(part, path)?
+}
+
+/// What reading a queue file produced: the records that could be trusted, and how many could not.
+pub struct Loaded {
+    /// The records that decoded, in file order.
+    pub records: Vec<bloodflow.storage.QueueRecord>,
+    /// How many records were refused, counting a file that could not be read as one refusal.
+    pub refused: u64,
+}
+
+/// The records stored at `path`.
+///
+/// A missing file is an empty queue with nothing refused: a first launch has no file yet. A
+/// file that cannot be read is an empty queue with one refusal: start-up does not fail on a
+/// queue it cannot read, and the caller says how many records were refused.
+pub fn QueueFile.load(path: str) -> Loaded needs { std.sys.Fs } {
+    let present: std.Result<bool, bloodflow.disk.DiskError> = try {
+        std.Result.Ok { value: bloodflow.disk.exists(path)? }
+    } catch {
+        err => std.Result.Err { error: err },
+    }
+    let found: bool = match present {
+        .Ok { value } => value,
+        .Err { .. } => {
+            return Loaded { records: Vec.new(), refused: 1u64 }
+        },
+    }
+    if !found {
+        return Loaded { records: Vec.new(), refused: 0u64 }
+    }
+    let read: std.Result<std.bytes.Bytes, bloodflow.disk.DiskError> = try {
+        std.Result.Ok { value: bloodflow.disk.read_bytes(path, QUEUE_READ_LIMIT)? }
+    } catch {
+        err => std.Result.Err { error: err },
+    }
+    match read {
+        .Ok { value } => {
+            let text: str = std.text.from_utf8_lossy(value.view_of())
+            let decoded: bloodflow.storage.Decoded = bloodflow.storage.QueueFile.decode(text)
+            Loaded { records: decoded.records, refused: decoded.refused }
+        },
+        .Err { .. } => Loaded { records: Vec.new(), refused: 1u64 },
+    }
+}
+
+/// What recovering a queue produced: the controller it restores to, and how many records it refused.
+pub struct Recovered {
+    /// The controller holding the recovered entries, paused and never started.
+    pub controller: Controller,
+    /// How many stored records were refused on the way back.
+    pub refused: u64,
+}
+
+/// The controller the queue stored at `path` restores to, under `settings`.
+///
+/// Entries come back in file order, with the identifiers they were stored under, and the next
+/// identifier after the highest of them — so a download added after a restart never collides
+/// with one that was recovered.
+pub fn QueueFile.recover(path: str, settings: Settings) -> Recovered needs { std.sys.Fs } {
+    let loaded: Loaded = QueueFile.load(path)
+    let entries: Vec<Entry> = Vec.new()
+    for i in 0..loaded.records.len() {
+        entries.push(QueueRecord.entry(loaded.records[i]))
+    }
+    Recovered { controller: Controller.restore(settings, entries), refused: loaded.refused }
+}
