@@ -1,9 +1,6 @@
 <div align="center">
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/icons/bloodflow-app.svg">
-  <img src="assets/icons/bloodflow-app.svg" alt="BloodFlow application icon" width="116">
-</picture>
+<img src="assets/icons/bloodflow-app-icon.png" alt="BloodFlow application icon" width="116">
 
 <h1>BloodFlow</h1>
 
