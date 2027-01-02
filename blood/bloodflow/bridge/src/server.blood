@@ -374,7 +374,8 @@ pub fn serve(move d: Daemon, budget: u64) -> Daemon
                 std.sys.Net.close_quiet(move listener)
                 fail std.sys.io_of(std.os.EINTR, "accept")
             }
-            .Ok { value: peer } => {
+            .Ok { value } => {
+                let peer: std.os.Fd = value
                 let read: std.Result<Request, HttpError> = try {
                     std.Result.Ok { value: read_request(peer, MAX_BODY)? }
                 } catch {
