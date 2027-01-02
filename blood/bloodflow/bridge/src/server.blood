@@ -137,7 +137,7 @@ pub fn Daemon.bounded(token: str, version: str, port: u16, limit: u64) -> Daemon
 /// `d` with `e` as its token and one more answer counted.
 pub fn Daemon.retokened(d: Daemon, token: str) -> Daemon {
     Daemon {
-        queue: Queue.copy(d.queue),
+        queue: Queue.duplicate(d.queue),
         token: token,
         version: d.version.clone(),
         port: d.port,
@@ -148,7 +148,7 @@ pub fn Daemon.retokened(d: Daemon, token: str) -> Daemon {
 /// `d` with a different queue, which is how an accepted batch is carried forward.
 pub fn Daemon.with_queue(d: Daemon, queue: Queue) -> Daemon {
     Daemon {
-        queue: Queue.copy(queue),
+        queue: Queue.duplicate(queue),
         token: d.token.clone(),
         version: d.version.clone(),
         port: d.port,
@@ -159,7 +159,7 @@ pub fn Daemon.with_queue(d: Daemon, queue: Queue) -> Daemon {
 /// `d` with one more answer counted, everything else unchanged.
 pub fn Daemon.counted(d: Daemon) -> Daemon {
     Daemon {
-        queue: Queue.copy(d.queue),
+        queue: Queue.duplicate(d.queue),
         token: d.token.clone(),
         version: d.version.clone(),
         port: d.port,
