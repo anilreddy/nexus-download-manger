@@ -1,0 +1,266 @@
+<!doctype html>
+<html lang="en" data-theme="system">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>BloodFlow Capture — Settings</title>
+    <link rel="stylesheet" href="../shared/theme.css" />
+    <link rel="stylesheet" href="options.css" />
+  </head>
+  <body>
+    <div class="shell">
+      <aside class="rail">
+        <div class="rail-brand" id="rail-brand"></div>
+        <div class="rail-title">
+          <span class="wordmark">BloodFlow</span>
+          <span class="rail-sub">Capture</span>
+        </div>
+        <nav class="rail-nav" aria-label="Sections">
+          <a href="#appearance" class="rail-link" data-section="appearance">Appearance</a>
+          <a href="#daemon" class="rail-link" data-section="daemon">Daemon</a>
+          <a href="#capture" class="rail-link" data-section="capture">Capture</a>
+          <a href="#overlay" class="rail-link" data-section="overlay">Page pill</a>
+          <a href="#privacy" class="rail-link" data-section="privacy">Privacy</a>
+        </nav>
+        <div class="rail-status">
+          <span class="status-dot" id="rail-dot" data-state="offline" aria-hidden="true"></span>
+          <span id="rail-status">Offline</span>
+        </div>
+      </aside>
+
+      <main class="content" role="main">
+        <header class="page-head">
+          <h1>Settings</h1>
+          <p class="lede">
+            BloodFlow Capture reads the page you are on and offers what it finds to the BloodFlow
+            daemon on this machine. Nothing leaves the machine, and nothing is captured until you turn
+            it on below.
+          </p>
+          <span class="preview-pill" id="preview-pill" hidden>Preview — no daemon, mock data</span>
+        </header>
+
+        <section class="card" id="appearance">
+          <div class="card-head">
+            <h2>Appearance</h2>
+            <p>The desktop application’s three settings, resolved the same way.</p>
+          </div>
+          <div class="theme-grid" role="radiogroup" aria-label="Appearance">
+            <button class="theme-card" type="button" role="radio" data-appearance="light" aria-checked="false">
+              <span class="theme-swatch swatch-light" aria-hidden="true"><span class="swatch-bar"></span><span class="swatch-bar short"></span></span>
+              <span class="theme-name">Light</span>
+              <span class="theme-note">Warm white canvas</span>
+            </button>
+            <button class="theme-card" type="button" role="radio" data-appearance="system" aria-checked="false">
+              <span class="theme-swatch swatch-system" aria-hidden="true"><span class="swatch-half light"></span><span class="swatch-half dark"></span></span>
+              <span class="theme-name">System</span>
+              <span class="theme-note">Follows the desktop</span>
+            </button>
+            <button class="theme-card" type="button" role="radio" data-appearance="dark" aria-checked="false">
+              <span class="theme-swatch swatch-dark" aria-hidden="true"><span class="swatch-bar"></span><span class="swatch-bar short"></span></span>
+              <span class="theme-name">Dark</span>
+              <span class="theme-note">Near-black canvas</span>
+            </button>
+          </div>
+          <label class="row">
+            <span class="row-text">
+              <span class="row-title">Follow the desktop application</span>
+              <span class="row-note">Adopt the appearance the daemon reports, while this is set to System.</span>
+            </span>
+            <input type="checkbox" class="switch" data-setting="followDesktop" />
+          </label>
+        </section>
+
+        <section class="card" id="daemon">
+          <div class="card-head">
+            <h2>Daemon</h2>
+            <p>
+              Native messaging is the primary bridge: the browser starts the host registered for
+              <code>com.bloodflow.daemon</code>, and there is no port and no token on the wire.
+            </p>
+          </div>
+
+          <label class="row row--stack">
+            <span class="row-title">Transport</span>
+            <select class="input" data-setting="bridge.transport">
+              <option value="native">Native messaging (recommended)</option>
+              <option value="websocket">WebSocket on localhost</option>
+              <option value="http">HTTP on localhost (legacy)</option>
+            </select>
+            <span class="row-note">A hand-off that cannot be delivered is queued in memory and flushed on reconnect.</span>
+          </label>
+
+          <label class="row row--stack">
+            <span class="row-title">Native host name</span>
+            <input class="input numeric" type="text" spellcheck="false" data-setting="bridge.nativeHost" />
+          </label>
+
+          <div class="grid-2">
+            <label class="row row--stack">
+              <span class="row-title">HTTP endpoint</span>
+              <input class="input numeric" type="text" spellcheck="false" data-setting="bridge.endpoint" />
+            </label>
+            <label class="row row--stack">
+              <span class="row-title">WebSocket</span>
+              <input class="input numeric" type="text" spellcheck="false" data-setting="bridge.websocket" />
+            </label>
+          </div>
+
+          <label class="row row--stack">
+            <span class="row-title">Pairing token</span>
+            <div class="inline">
+              <input class="input numeric" type="password" spellcheck="false" placeholder="paste the token the daemon printed" data-setting="bridge.token" />
+              <button class="bf-button" id="pair" type="button">Pair</button>
+              <button class="bf-button bf-button--ghost" id="reconnect" type="button">
+                <span id="reconnect-icon"></span>
+                <span>Reconnect</span>
+              </button>
+            </div>
+            <span class="row-note" id="pairing-note">Not paired. Native messaging pairs without a token.</span>
+          </label>
+
+          <label class="row">
+            <span class="row-text">
+              <span class="row-title">Reconnect automatically</span>
+              <span class="row-note">Backs off from half a second to forty seconds; one alarm, not a loop.</span>
+            </span>
+            <input type="checkbox" class="switch" data-setting="bridge.autoReconnect" />
+          </label>
+        </section>
+
+        <section class="card" id="capture">
+          <div class="card-head">
+            <h2>Capture</h2>
+            <p>
+              Interception reads two response headers — <code>Content-Type</code> and
+              <code>Content-Disposition</code> — to notice a file the page never linked. It reads no
+              bodies, cancels nothing, and stores no header values.
+            </p>
+          </div>
+
+          <label class="row">
+            <span class="row-text">
+              <span class="row-title">Watch this browser’s downloads</span>
+              <span class="row-note">Off by default. Requires host access, which the browser asks you for.</span>
+            </span>
+            <input type="checkbox" class="switch" data-setting="interception.enabled" />
+          </label>
+
+          <div class="row-actions">
+            <button class="bf-button" id="grant" type="button">Grant site access</button>
+            <span class="row-note" id="grant-note">Not granted — the popup can still scan the tab you click from.</span>
+          </div>
+
+          <label class="row">
+            <span class="row-text">
+              <span class="row-title">Content-Disposition attachments</span>
+              <span class="row-note">A server saying “save this” is the strongest signal there is.</span>
+            </span>
+            <input type="checkbox" class="switch" data-setting="interception.attachments" />
+          </label>
+
+          <label class="row">
+            <span class="row-text">
+              <span class="row-title">Large binary responses</span>
+              <span class="row-note">Above the size floor, from a MIME type that is never a page.</span>
+            </span>
+            <input type="checkbox" class="switch" data-setting="interception.bulkMime" />
+          </label>
+
+          <label class="row">
+            <span class="row-text">
+              <span class="row-title">Browser download events</span>
+              <span class="row-note">When the browser itself decides something is a download.</span>
+            </span>
+            <input type="checkbox" class="switch" data-setting="interception.browserDownloads" />
+          </label>
+
+          <label class="row">
+            <span class="row-text">
+              <span class="row-title">Hand off automatically</span>
+              <span class="row-note">Send a captured target to the daemon without asking. Off by default.</span>
+            </span>
+            <input type="checkbox" class="switch" data-setting="interception.autoHandoff" />
+          </label>
+
+          <label class="row row--stack">
+            <span class="row-title">Size floor for a binary response</span>
+            <div class="inline">
+              <input class="input numeric" type="number" min="0" step="1024" data-setting="interception.minBytes" />
+              <span class="unit" id="min-bytes-label">1.0 MB</span>
+            </div>
+          </label>
+
+          <div class="grid-2">
+            <label class="row row--stack">
+              <span class="row-title">Only these domains</span>
+              <textarea class="input numeric" rows="3" spellcheck="false" placeholder="one per line, *.example.com" data-setting="interception.allowedDomains"></textarea>
+              <span class="row-note">Empty means every domain that host access covers.</span>
+            </label>
+            <label class="row row--stack">
+              <span class="row-title">Never these domains</span>
+              <textarea class="input numeric" rows="3" spellcheck="false" placeholder="one per line, *.internal" data-setting="interception.blockedDomains"></textarea>
+              <span class="row-note">A blocked domain wins over an allowed one.</span>
+            </label>
+          </div>
+        </section>
+
+        <section class="card" id="overlay">
+          <div class="card-head">
+            <h2>Page pill</h2>
+            <p>A small floating counter on pages with several streams, with one-click hand-off.</p>
+          </div>
+          <label class="row">
+            <span class="row-text">
+              <span class="row-title">Show the pill on media pages</span>
+              <span class="row-note">Dismissing it hides it for that site for the session.</span>
+            </span>
+            <input type="checkbox" class="switch" data-setting="overlay.enabled" />
+          </label>
+          <label class="row row--stack">
+            <span class="row-title">Show it from this many streams</span>
+            <input class="input numeric" type="number" min="1" max="50" data-setting="overlay.minStreams" />
+          </label>
+        </section>
+
+        <section class="card" id="privacy">
+          <div class="card-head">
+            <h2>Privacy</h2>
+            <p>What is stored, where, and how to make it stop.</p>
+          </div>
+          <dl class="facts">
+            <div class="fact">
+              <dt>Stored locally</dt>
+              <dd>The capture list: URLs, filenames, sizes, categories, and the tab a target came from.</dd>
+            </div>
+            <div class="fact">
+              <dt>Never stored</dt>
+              <dd>Cookie values, <code>Authorization</code> headers, page bodies. Header <em>names</em> are recorded; values live in memory until hand-off.</dd>
+            </div>
+            <div class="fact">
+              <dt>Sent to</dt>
+              <dd>Only the daemon on this machine: the native host, <code>127.0.0.1</code>, or a socket on loopback.</dd>
+            </div>
+            <div class="fact">
+              <dt>Cleared by</dt>
+              <dd>The button below, which empties the capture list without touching your settings.</dd>
+            </div>
+          </dl>
+          <div class="row-actions">
+            <button class="bf-button" id="clear-cache" type="button">
+              <span id="clear-icon"></span>
+              <span>Clear captured cache</span>
+            </button>
+            <span class="row-note" id="cache-count">—</span>
+          </div>
+        </section>
+
+        <footer class="page-foot">
+          <span>Protocol v1 · <a href="../docs/pairing-protocol.md">pairing spec</a></span>
+          <span id="version">—</span>
+        </footer>
+      </main>
+    </div>
+
+    <script type="module" src="options.js"></script>
+  </body>
+</html>

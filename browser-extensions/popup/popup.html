@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en" data-theme="system">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>BloodFlow Capture</title>
+    <link rel="stylesheet" href="../shared/theme.css" />
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <main class="popup" role="main">
+      <header class="header">
+        <div class="brand" id="brand"></div>
+        <div class="header-title">
+          <span class="wordmark">BloodFlow</span>
+          <span class="subtitle" id="subtitle">Capture</span>
+        </div>
+        <div class="header-actions">
+          <button class="bf-icon-button" id="theme-toggle" type="button" aria-label="Appearance: System">
+            <span id="theme-icon"></span>
+          </button>
+          <button class="bf-icon-button" id="options-link" type="button" aria-label="Open settings">
+            <span id="options-icon"></span>
+          </button>
+        </div>
+      </header>
+
+      <section class="status" aria-label="Daemon status">
+        <span class="status-dot" id="status-dot" data-state="offline" aria-hidden="true"></span>
+        <span class="status-label" id="status-label">Offline / Queueing</span>
+        <span class="status-spacer"></span>
+        <span class="preview-pill" id="preview-pill" hidden>Preview</span>
+        <span class="speed numeric" id="speed">0 B/s</span>
+        <button class="bf-icon-button status-action" id="reconnect" type="button" aria-label="Reconnect or pair">
+          <span id="reconnect-icon"></span>
+        </button>
+      </section>
+
+      <section class="sparkline-wrap" aria-label="Aggregate speed, last minute">
+        <svg class="sparkline" id="sparkline" viewBox="0 0 360 34" preserveAspectRatio="none" aria-hidden="true">
+          <defs>
+            <linearGradient id="spark-fill" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stop-color="var(--accent)" stop-opacity="0.24" />
+              <stop offset="100%" stop-color="var(--accent)" stop-opacity="0" />
+            </linearGradient>
+          </defs>
+          <path class="spark-area" id="spark-area" d="" />
+          <path class="spark-line" id="spark-line" d="" />
+        </svg>
+        <div class="spark-meta">
+          <span id="flow-summary" class="spark-caption numeric">No active flows</span>
+          <button class="bf-button bf-button--ghost telemetry" id="telemetry" type="button">
+            <span id="telemetry-icon"></span>
+            <span>Telemetry</span>
+          </button>
+        </div>
+      </section>
+
+      <nav class="chips" id="chips" aria-label="Filter by category"></nav>
+
+      <section class="page-row">
+        <div class="page-meta">
+          <span class="page-title" id="page-title">This tab</span>
+          <span class="page-host numeric" id="page-host"></span>
+        </div>
+        <button class="bf-button" id="scan" type="button">
+          <span id="scan-icon"></span>
+          <span>Scan page</span>
+        </button>
+      </section>
+
+      <ul class="targets" id="targets" aria-label="Captured downloads"></ul>
+
+      <p class="empty" id="empty" hidden>
+        Nothing captured on this tab yet. Scan it, or turn on interception in settings.
+      </p>
+
+      <footer class="footer">
+        <label class="select-all">
+          <input type="checkbox" id="select-all" />
+          <span id="selection-label" class="numeric">0 selected</span>
+        </label>
+        <div class="footer-actions">
+          <button class="bf-button" id="grab-all" type="button">Grab all</button>
+          <button class="bf-button bf-button--primary" id="send-selected" type="button" disabled>
+            Send selected
+          </button>
+        </div>
+      </footer>
+
+      <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+    </main>
+
+    <script type="module" src="popup.js"></script>
+  </body>
+</html>

@@ -1,79 +1,138 @@
-# BloodFlow browser extensions
+# BloodFlow Capture — the browser extension
 
-> **Status: unported.** The extension submits a link to the application's loopback bridge, and that
-> bridge is implemented by the **archived Rust application** — the active Blood implementation has no
-> bridge server yet, so there is nothing for these packages to talk to. The sources build and validate;
-> they do not work end to end with the current application.
+A Manifest V3 extension that finds what a page can download and hands it to BloodFlow on the same
+machine. It is the browser half of the application in `blood/`, and it looks like it: the same
+squircle arterial-droplet emblem, the same Light / System / Dark setting resolved the same way, the
+same hairline borders and tabular counters.
 
-The extension packages can intercept actual HTTP/HTTPS browser download events and submit them to BloodFlow when interception is enabled. They also provide an explicit context-menu action. Chrome and Edge use the
-same Manifest V3 package; Firefox uses a separate Manifest V2 package.
+> **Status: the extension is complete; the daemon it talks to is not.** The Blood implementation in
+> `blood/bloodflow/` has no bridge server yet, so an installed extension reports
+> **Offline / Queueing** and queues hand-offs in memory. What it can do without a daemon — scan a page,
+> de-duplicate targets, keep the list, render every surface — works today, and the pairing protocol it
+> will speak is written down in [`docs/pairing-protocol.md`](docs/pairing-protocol.md). Nothing here
+> claims an end-to-end transfer that has not run.
+
+## Look at it without installing anything
+
+```sh
+python3 -m http.server 8080 --directory browser-extensions
+# then open http://localhost:8080/preview/
+```
+
+`preview/index.html` loads the real popup (three times: light, dark, offline) and the real settings
+page against `shared/mock-ipc.js`, which stands in for `chrome.*`. Every surface renders a small
+**Preview** pill when it is running on the mock.
+
+## Layout
+
+```
+browser-extensions/
+├── manifest.json              MV3: permissions, optional host access, action, worker, options
+├── background/
+│   ├── service-worker.js      the router: the only owner of state
+│   ├── capture.js             the capture store: one list, one de-duplication rule, one bound
+│   ├── bridge.js              native messaging → WebSocket → HTTP, plus the offline queue
+│   └── intercept.js           webRequest + downloads: observation only, never interference
+├── content/
+│   ├── scanner.js             the DOM scan: links, media, sources, embeds, canvas exports, streams
+│   └── overlay.js             the optional page pill ("14 streams · Send to BloodFlow")
+├── popup/                     the 400px surface
+├── options/                   settings, appearance, interception rules, privacy
+├── shared/
+│   ├── theme.css              every colour, in three appearances
+│   ├── theme.js               Light / System / Dark resolution, storage and media-query sync
+│   ├── categories.js          what a thing is — the one classifier the whole extension shares
+│   ├── format.js              sizes, speeds, counts, relative time
+│   ├── icons.js               the 1.5px-stroke icon set, on a 24-unit grid
+│   ├── protocol.js            the message vocabulary the four surfaces share
+│   ├── storage.js             settings, their defaults, the pairing record
+│   └── mock-ipc.js            the fixture adapter used by the preview and the tests
+├── icons/                     five toolbar states × four sizes, drawn by `icons/generate.py`
+├── docs/pairing-protocol.md   the contract the daemon has to meet
+└── test/                      `node --test` over the parts that are pure functions
+```
+
+## Design parity
+
+The palettes are the desktop's, value for value (`blood/bloodflow/ui/src/theme.blood`): warm-white
+canvas `#f8f8fa` and white panels in light, `#101014` and `#19191f` in dark, the same text and border
+ramps, and the same `1px` hairline. The accent is the one deliberate difference, taken from the brand
+sheet for the web rather than the app's `#d92d3e`: `#c81e1e` in light, `#dc2626` in dark with
+`#ef4444` for the dark hover — a 400px popup sits next to browser chrome, not next to the app's own
+canvas.
+
+`System` is not a third theme. `shared/theme.js` resolves it — from `prefers-color-scheme`, or from
+the appearance the daemon reports — into the same two palettes the app has, which is exactly
+`Preference.resolve` in `bloodflow.ui.theme`.
+
+## What it captures
+
+| source | what it sees |
+| --- | --- |
+| DOM scan | `<a>`, `<area>`, `<source>`, `<video>`, `<audio>`, `<picture>` (largest `srcset` entry), `<embed>`, `<object>`, `rel="alternate"`/`enclosure`, `<track>`, canvas export hooks, `blob:` players |
+| Shapes | `.m3u8` / `.mpd` manifests and segments, `.tar.gz` / `.zip` / `.7z` / `.iso` / `.dmg` / `.AppImage` / `.blp`, datasets, documents |
+| Response headers | `Content-Type` (bulk binary MIME) and `Content-Disposition: attachment`, with `Content-Length` as the size |
+| Browser downloads | `chrome.downloads.onCreated` — the strongest signal there is |
+| Right-click | link, page ("grab everything") and selection |
+
+De-duplication is `dedupeKey(url)`: fragments dropped, `utm_*`/`gclid`/`fbclid` dropped, every other
+query parameter kept — `?id=1` and `?id=2` are different downloads. Identity is that key plus the
+filename, so two `download.php?id=` responses stay separate.
+
+## What it never does
+
+- Never reads, stores or logs a cookie value, an `Authorization` header, or a page body. Header
+  *names* are recorded; the two values that make a signed URL work (`referer`) travel in memory at
+  hand-off time and are never written to storage.
+- Never blocks, redirects, cancels or rewrites a request. Manifest V3 removed blocking `webRequest`
+  for ordinary extensions, and this design does not want it: a download manager that can rewrite
+  traffic is a different product.
+- Never captures before being asked. Interception is off by default, host access is
+  `optional_host_permissions` requested explicitly, and the content script is registered only after
+  both.
+- Never sends anything off the machine. There is no configurable host — only a port and a path on
+  loopback, or the OS channel native messaging uses.
+
+## Permissions, and why each one
+
+| permission | why |
+| --- | --- |
+| `storage` | settings, the capture list, the pairing record |
+| `activeTab` | scan the tab the person opened the popup on, without standing host access |
+| `scripting` | inject the scanner on that tab, and register it for allowed sites |
+| `downloads` | observe browser downloads; the extension never calls `downloads.download` |
+| `webRequest` | read two response headers, observationally |
+| `contextMenus` | the three right-click actions |
+| `nativeMessaging` | the primary bridge to the daemon |
+| `alarms` | one reconnection alarm with backoff, so the worker is not a polling loop |
+| `optional_host_permissions` | `*://*/*`, requested only when interception is turned on |
 
 ## Build and validate
 
-From the repository root, with Python 3 installed:
-
 ```sh
-python3 browser-extensions/build.py --output /tmp/bloodflow-browser-extensions
+python3 browser-extensions/build.py --check                            # manifest, sources, icons
+python3 browser-extensions/build.py --output dist/browser-extensions   # chrome/, edge/, firefox/
+node --test "browser-extensions/test/*.test.mjs"                       # 25 tests over the pure modules
+python3 browser-extensions/icons/generate.py --check                   # 20 toolbar icons present
+
+# the two surfaces, rendered without a browser (jsdom is not a dependency of this repository)
+npm install --prefix /tmp/domcheck jsdom
+BLOODFLOW_JSDOM=/tmp/domcheck/node_modules/jsdom \
+  node --test --test-force-exit "browser-extensions/test/*.mjs"
 ```
 
-The script writes `chrome`, `edge`, and `firefox` directories. It also checks
-the manifests and rejects header-capture APIs and console logging in the
-extension sources. JavaScript can additionally be checked with `node --check`.
-The generated `browser-extensions/dist/` directory is ignored by Git.
+The DOM check proves the popup and the settings page render against the mock — brand mark drawn, six
+category chips, five fixture targets, a sparkline path, the seeded appearance applied. It proves
+nothing about a pixel, which is why the preview above exists.
 
-## Install
+The build refuses a source that logs to the console, captures header values, or declares a permission
+the README does not explain, so the privacy section above is enforced rather than promised.
 
-- **Chrome / Edge:** open the browser's extension developer mode and choose
-  **Load unpacked**, then select `chrome` or `edge` from the build output.
-- **Firefox:** open `about:debugging#/runtime/this-firefox`, choose **Load
-  Temporary Add-on**, and select `firefox/manifest.json`. A permanently
-  installed Firefox add-on requires the normal Firefox signing process.
+## Install (unpacked)
 
-Enable **Browser integration** in the desktop settings. The worker writes the
-actual loopback port and generated token to `browser-connection.json` below the
-BloodFlow application data directory (alongside `browser-token`). Copy those two
-values into the extension popup once. The connection file is separate from
-Phase 4 settings JSON and must be treated as a secret; it is removed when the
-listener stops. If Automatic port selection is used, the connection file contains
-the OS-assigned port rather than zero.
+1. `chrome://extensions` → **Developer mode** → **Load unpacked** → this folder.
+2. Open the popup, then **Settings → Grant site access** if you want interception.
+3. Install the native host manifest from `docs/pairing-protocol.md` once the daemon exists.
 
-## Permissions and data flow
-
-- `downloads` observes actual browser download creation events. When interception is enabled, the extension submits the URL and suggested filename to BloodFlow, then cancels the browser transfer only after BloodFlow accepts the submission.
-- If the local bridge is unavailable or rejects a submission, the browser download is left running.
-- `contextMenus` provides the explicit **Send link to BloodFlow** action.
-- `storage` stores bridge settings in the extension only.
-- Host permissions allow capture of HTTP/HTTPS pages and requests to the
-  loopback bridge. The native bridge binds only to `127.0.0.1`; it is never
-  exposed on a LAN or public interface.
-
-Download interception is optional and controlled by the extension setting. A context-menu submission is a separate user action. The extension sends an empty header map and never sets `approve_sensitive_headers`.
-
-## Native bridge protocol
-
-The Rust `nexus-browser` crate provides authenticated JSON endpoints:
-
-- `GET /v1/health`
-- `POST /v1/capture`
-- `POST /v1/download`
-
-Requests use the `X-Nexus-Auth` header. Bodies are limited to 16 KiB, unknown
-JSON fields are rejected, and only HTTP/HTTPS URLs without embedded credentials
-are accepted. CORS responses are limited to Chrome/Edge extension origins and
-Firefox extension origins.
-
-Only `accept`, `accept-language`, `content-type`, and `user-agent` headers are
-forwarded without an additional approval assertion. Other non-credential
-headers require an explicit approval assertion from the caller. `cookie`,
-`authorization`, `proxy-authorization`, and `set-cookie` are always rejected,
-even when that assertion is present. Header values are never logged.
-
-## Current integration boundary
-
-The bridge transport, extension packages and desktop `BrowserHandler` are
-implemented. The handler creates tasks through the existing engine, persists
-queue/category metadata and suppresses duplicate submissions in SQLite.
-URLs containing userinfo credentials are rejected. The desktop handler does
-not forward browser cookies, authorization headers or other request headers;
-authenticated transfers require a separately designed and explicitly approved
-flow. A real browser-to-desktop transfer still needs manual acceptance testing.
+Firefox: `build.py --output …` writes a `firefox/` directory whose manifest uses `background.scripts`
+and `browser_specific_settings`; load it from `about:debugging#/runtime/this-firefox`.
