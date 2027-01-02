@@ -215,7 +215,7 @@ pub fn Daemon.enqueue(move d: Daemon, move e: Envelope) -> (Answer, Daemon) {
         .None => {}
     }
     let items: Vec<Item> = try {
-        validate_items(e.items)?
+        validate_items(move e.items)?
     } catch {
         err => return (Answer.refuse(id, err), Daemon.counted(d))
     }
@@ -336,8 +336,8 @@ pub fn status_for(e: HttpError) -> Status {
     match e {
         .Closed => .BadRequest,
         .HeadTooLarge => .TooLarge,
-        .BodyTooLarge => .TooLarge,
-        .Malformed => .BadRequest,
+        .BodyTooLarge { .. } => .TooLarge,
+        .Malformed { .. } => .BadRequest,
     }
 }
 

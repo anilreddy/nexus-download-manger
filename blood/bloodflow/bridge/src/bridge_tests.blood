@@ -132,7 +132,7 @@ test "a frame is four little-endian bytes of length and then exactly that payloa
     assert std.bytes.Bytes.len(bytes) == 9u64
     assert std.bytes.Bytes.byte(bytes, 0u64) == 5u8
     assert std.bytes.Bytes.byte(bytes, 1u64) == 0u8
-    let pull: Pull = split(Reader { buf: bytes, max: MAX_FRAME })
+    let pull: Pull = split(move Reader { buf: bytes, max: MAX_FRAME })
     match pull {
         .Frame { payload, rest } => {
             assert payload == "hello"
@@ -149,11 +149,11 @@ test "two frames in one read are two frames, in order" {
     let both: std.bytes.Bytes = encode("one")
     let second: std.bytes.Bytes = encode("two")
     std.bytes.Bytes.push_bytes(mut both, second.view_of())
-    let first: Pull = split(Reader { buf: both, max: MAX_FRAME })
+    let first: Pull = split(move Reader { buf: both, max: MAX_FRAME })
     match first {
         .Frame { payload, rest } => {
             assert payload == "one"
-            let again: Pull = split(Reader { buf: rest, max: MAX_FRAME })
+            let again: Pull = split(move Reader { buf: rest, max: MAX_FRAME })
             match again {
                 .Frame { payload, rest } => {
                     assert payload == "two"
@@ -171,7 +171,7 @@ test "two frames in one read are two frames, in order" {
 test "a frame cut short is a truncation, and a length past the cap is refused unread" {
     let short: std.bytes.Bytes = encode("hello")
     std.bytes.Bytes.truncate(mut short, 7u64)
-    let cut: Pull = split(Reader { buf: short, max: MAX_FRAME })
+    let cut: Pull = split(move Reader { buf: short, max: MAX_FRAME })
     match cut {
         .Frame { .. } => assert false,
         .Eof => assert false,
@@ -187,7 +187,7 @@ test "a frame cut short is a truncation, and a length past the cap is refused un
     }
 
     let huge: std.bytes.Bytes = header_of(MAX_FRAME + 1u64)
-    let refused: Pull = split(Reader { buf: huge, max: MAX_FRAME })
+    let refused: Pull = split(move Reader { buf: huge, max: MAX_FRAME })
     match refused {
         .Frame { .. } => assert false,
         .Eof => assert false,
@@ -317,7 +317,7 @@ test "a status request says zero speed and the depth the queue actually has" {
     let accepted: (Answer, Daemon) = Daemon.handle(
         move started, request_to("/v1/enqueue", enqueue_body("b-9", "https://example.org/a.zip"), TEST_TOKEN),
     )
-    let (answer, after) = accepted
+    let (_answer, after) = accepted
     let status: Answer = Daemon.status(after, "s-1")
     let text: str = render_envelope(status.frame)
     assert std.text.contains(text, "\"type\":\"status\"")
@@ -330,7 +330,7 @@ test "an unknown path and an unknown type are both answered, never ignored" {
     let unknown: (Answer, Daemon) = Daemon.handle(
         move started, request_to("/v1/nope", "{}", TEST_TOKEN),
     )
-    let (path_answer, after) = unknown
+    let (path_answer, _after) = unknown
     assert path_answer.status == Status.BadRequest
     assert std.text.contains(render_envelope(path_answer.frame), "no such path")
 
@@ -339,7 +339,7 @@ test "an unknown path and an unknown type are both answered, never ignored" {
         move started_again,
         request_to("/v1/enqueue", "{\"v\":1,\"id\":\"r\",\"type\":\"enquue\",\"batch\":\"b\"}", TEST_TOKEN),
     )
-    let (type_answer, twice) = typo
+    let (type_answer, _twice) = typo
     assert type_answer.status == Status.BadRequest
     assert std.text.contains(render_envelope(type_answer.frame), "unknown message type")
 }
@@ -376,7 +376,7 @@ test "an environment with no token configures a daemon that refuses every socket
         let turn: (Answer, Daemon) = Daemon.handle(
             move started, request_to("/v1/status", "", ""),
         )
-        let (answer, after) = turn
+        let (answer, _after) = turn
         assert answer.status == Status.Unauthorized
     }
 }

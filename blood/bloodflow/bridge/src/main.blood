@@ -106,7 +106,7 @@ pub fn run_serve(budget: u64) -> u8
     std.sys.Stdio.eprintln("bridge: mode=serve port=${settings.port} tokenHint=…${token_hint(token)}")
     let started: Daemon = Daemon.new(token, VERSION, settings.port)
     let served: Daemon = try {
-        serve(started, budget)?
+        serve(move started, budget)?
     } catch {
         std.sys.IoError { .. } => {
             std.sys.Stdio.eprintln("bridge: the loopback listener stopped; nothing was left open")
@@ -133,7 +133,7 @@ pub fn run_native(origin: str, budget: u64) -> u8
     }
     std.sys.Stdio.eprintln("bridge: mode=native origin=${origin}")
     let started: Daemon = Daemon.new("", VERSION, DEFAULT_PORT)
-    let served: Daemon = serve_native(started, budget)
+    let served: Daemon = serve_native(move started, budget)
     std.sys.Stdio.eprintln("bridge: native session ended after ${served.served} answers")
     EXIT_OK
 }

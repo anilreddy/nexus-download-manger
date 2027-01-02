@@ -116,13 +116,13 @@ pub enum BridgeError {
 /// The stable string the protocol names for `e`.
 pub fn BridgeError.code(e: BridgeError) -> str {
     match e {
-        .Malformed => "bad_request",
-        .UnsupportedVersion => "unsupported_version",
+        .Malformed { .. } => "bad_request",
+        .UnsupportedVersion { .. } => "unsupported_version",
         .Unauthenticated => "unauthenticated",
-        .BadRequest => "bad_request",
-        .TooLarge => "too_large",
-        .Busy => "busy",
-        .Internal => "internal",
+        .BadRequest { .. } => "bad_request",
+        .TooLarge { .. } => "too_large",
+        .Busy { .. } => "busy",
+        .Internal { .. } => "internal",
     }
 }
 

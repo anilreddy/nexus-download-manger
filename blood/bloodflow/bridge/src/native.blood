@@ -96,7 +96,7 @@ pub fn serve_native(move d: Daemon, budget: u64) -> Daemon
     let written: u64 = 0u64
     std.sys.Stdio.eprintln("bridge: native messaging on stdin/stdout")
     while running {
-        let pull: Pull = Reader.next(reader)
+        let pull: Pull = Reader.next(move reader)
         match pull {
             .Frame { payload, rest } => {
                 reader = Reader { buf: rest, max: MAX_FRAME }
