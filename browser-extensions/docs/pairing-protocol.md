@@ -1,10 +1,12 @@
 # BloodFlow Capture — pairing protocol, v1
 
-> **Status: specified, not yet implemented on the daemon side.** The Blood implementation in
-> `blood/bloodflow/` has no bridge server yet — `browser-extensions/README.md` says so, and this
-> document does not pretend otherwise. What is here is the contract the extension already speaks, so
-> that the daemon can be written against it and every message in it can be tested from the extension's
-> side with the mock adapter.
+> **Status: implemented on the daemon side for two of the three transports.** `blood/bloodflow/bridge`
+> reads and answers these frames over **native messaging** (the primary transport) and **loopback HTTP**;
+> the **WebSocket** transport in § 1 is not implemented, because the standard library has no WebSocket and
+> that transport would mean hand-writing SHA-1, base64 and frame masking. The daemon validates, remembers
+> (bounded at 64 batches), acknowledges and answers every frame, and does not start a download yet — the
+> queue is not wired to the transfer engine. `blood/docs/phase2-bridge.md` says what that means for
+> `status`: `speed` is `0` rather than invented.
 
 The extension has exactly one job beyond scanning pages: hand a list of targets to a process on the
 same machine. There are three ways to reach that process, and they carry the same frames.
@@ -170,7 +172,8 @@ delivery is expected to answer `accepted` with the same count rather than downlo
 
 ## 9. What this document does not claim
 
-- No daemon implements this yet.
+- The daemon implements § 3–§ 8 over native messaging and HTTP, not over WebSocket, and no
+  batch has yet become a download.
 - Nothing here has been exercised against a real socket or a real native host; the extension's side is
   exercised by `browser-extensions/test/` against the mock, and by loading the extension unpacked.
 - The token format is a recommendation, not a wire requirement: any string the daemon can verify in

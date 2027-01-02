@@ -1,0 +1,91 @@
+/// The pairing token: 24 random bytes, written as hex, compared without a telling early return.
+///
+/// The token is the whole of the daemon's authentication story — there is no account, no password and
+/// no TLS on a loopback socket — so it is generated from the host's entropy service rather than a
+/// clock, it is never logged in full, and the comparison walks both sides to the end whatever it finds
+/// so that the time it takes says nothing about how much of a guess was right.
+///
+/// 192 bits is chosen to make a guess hopeless rather than merely expensive: a client that tries a
+/// million tokens a second over loopback is still a rounding error against 2^192.
+namespace bloodflow.bridge;
+
+/// Bytes of entropy behind one token. Doubled into hex, it is [[TOKEN_HEX]] characters.
+pub const TOKEN_BYTES: u64 = 24u64;
+
+/// The width of a minted token's text.
+pub const TOKEN_HEX: u64 = 48u64;
+
+/// How many trailing characters a hint shows: enough for a person to tell two tokens apart in the
+/// options page, far too few to guess the rest.
+pub const HINT_CHARS: u64 = 4u64;
+
+/// A fresh token's text, lowercase hex.
+pub fn mint_token() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let raw: Vec<u8> = std.sys.Random.bytes(TOKEN_BYTES)?
+    let out: str = std.text.with_capacity(TOKEN_HEX)
+    let i: u64 = 0u64
+    while i < TOKEN_BYTES {
+        let b: u8 = raw[i]
+        std.text.push_byte(mut out, std.enc.hex_digit_lower(b.to_u64() >> 4u64))
+        std.text.push_byte(mut out, std.enc.hex_digit_lower(b.to_u64() & 15u64))
+        i = i + 1u64
+    }
+    out
+}
+
+/// The last [[HINT_CHARS]] characters of `token`, which is what the options page shows.
+///
+/// Built from bytes rather than a substring so a token shorter than the hint is a short hint, not a
+/// panic: an operator who set `BLOODFLOW_BRIDGE_TOKEN` to something hand-typed still gets a display.
+pub fn token_hint(token: str) -> str {
+    let len: u64 = token.len
+    let from: u64 = if len > HINT_CHARS { len - HINT_CHARS } else { 0u64 }
+    let out: str = std.text.with_capacity(HINT_CHARS)
+    let i: u64 = from
+    while i < len {
+        std.text.push_byte(mut out, token.byte(i))
+        i = i + 1u64
+    }
+    out
+}
+
+/// Whether `given` is the token this daemon was started with, in constant time.
+///
+/// Lengths are compared first because they cannot be hidden — a percent of a second per byte is
+/// measurable, but a length is public anyway — and then every byte is folded into one accumulator, so
+/// the loop always runs to the end of the longer text.
+pub fn token_matches(expected: str, given: str) -> bool {
+    let a: u64 = expected.len
+    let b: u64 = given.len
+    let limit: u64 = if a > b { a } else { b }
+    let differing: u64 = if a == b { 0u64 } else { 1u64 }
+    let acc: u64 = differing
+    let i: u64 = 0u64
+    while i < limit {
+        let left: u64 = if i < a { expected.byte(i).to_u64() } else { 0u64 }
+        let right: u64 = if i < b { given.byte(i).to_u64() } else { 0u64 }
+        acc = acc | (left ^ right)
+        i = i + 1u64
+    }
+    acc == 0u64
+}
+
+/// Whether `token` is shaped like a minted token: [[TOKEN_HEX]] lowercase hex characters.
+///
+/// A token that came from the environment is checked rather than trusted, because a stray newline in a
+/// shell profile would otherwise be a pairing failure nobody can explain.
+pub fn token_well_formed(token: str) -> bool {
+    if token.len != TOKEN_HEX {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < TOKEN_HEX {
+        let b: u8 = token.byte(i)
+        let digit: bool = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+        if !digit {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}

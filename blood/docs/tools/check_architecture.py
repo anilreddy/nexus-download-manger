@@ -62,6 +62,7 @@ RANKS = {
     "bloodflow.windowhost": 5,
     "bloodflow.plates": 5,
     "bloodflow.shell": 5,
+    "bloodflow.bridge": 5,
     "bloodflow.audit": 5,
 }
 
@@ -88,6 +89,7 @@ ROOTS = (
     "bloodflow.windowhost",
     "bloodflow.plates",
     "bloodflow.shell",
+    "bloodflow.bridge",
 )
 
 # The one package allowed to declare an `ffi` block, and the only one that may reach the operating

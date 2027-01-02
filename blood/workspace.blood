@@ -112,6 +112,7 @@ Workspace {
         "bloodflow/plates",
         "bloodflow/platform",
         "bloodflow/shell",
+        "bloodflow/bridge",
     ]
     toolchain: "0.0.30"
 }

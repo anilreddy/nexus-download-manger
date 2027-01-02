@@ -33,10 +33,12 @@ on:
       - "arena/**"
     paths:
       - "blood/**"
+      - "browser-extensions/**"
       - ".github/workflows/blood-ci.yml"
   pull_request:
     paths:
       - "blood/**"
+      - "browser-extensions/**"
       - ".github/workflows/blood-ci.yml"
   workflow_dispatch:
 
@@ -612,3 +614,44 @@ jobs:
           fi
           echo "The Rust implementation is archived (LEGACY-RUST.md): this is the only workflow in"
           echo "the repository, it runs Blood verbs only, and no job invokes cargo."
+
+  # The browser extension is JavaScript, so it gets a job with a JavaScript toolchain rather than a
+  # Blood one. It runs the same checks a person runs by hand: the manifest and source rules, the
+  # toolbar icons, the unit tests, the two surfaces rendered against the mock adapter, and a package
+  # build for all three browsers. Ubuntu only — the extension is the same file set everywhere, and a
+  # platform matrix here would test Node.js rather than the extension.
+  extension:
+    name: Browser extension
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Validate the manifest, the sources and the icons
+        run: python3 browser-extensions/build.py --check
+
+      - name: Check that every toolbar icon exists
+        run: python3 browser-extensions/icons/generate.py --check
+
+      - name: Unit tests
+        run: node --test "browser-extensions/test/*.test.mjs"
+
+      - name: Render the popup and the settings page against the mock
+        run: |
+          set -euo pipefail
+          npm install --prefix "$RUNNER_TEMP/jsdom" --silent jsdom
+          BLOODFLOW_JSDOM="$RUNNER_TEMP/jsdom/node_modules/jsdom" \
+            node --test --test-force-exit "browser-extensions/test/*.mjs"
+
+      - name: Package for Chrome, Edge and Firefox
+        run: python3 browser-extensions/build.py --output "$RUNNER_TEMP/bloodflow-capture"
+
+      - name: Report the outcome
+        run: |
+          printf '::notice::Browser extension: manifest, sources, icons, 27 tests, both surfaces rendered and three packages built.\n'

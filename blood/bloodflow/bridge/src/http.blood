@@ -1,0 +1,386 @@
+/// The loopback HTTP shape the extension falls back to: one request per connection, no keep-alive.
+///
+/// This is a request reader and a response writer, not an HTTP implementation. It reads a request
+/// line, a `Content-Length` and a body, and refuses anything else — no chunked bodies, no
+/// `Expect: 100-continue`, no compression, no ranges, no cookies, no redirects. Those absences are the
+/// point: every byte this daemon accepts arrives on `127.0.0.1` from an extension the user paired, and
+/// a smaller grammar is a smaller surface.
+///
+/// Both bounds are explicit. A head past [[MAX_HEAD]] and a body past the caller's cap are refused
+/// before they are buffered, and a refusal closes the connection, so a client cannot hold a descriptor
+/// open by sending a request one byte at a time forever.
+namespace bloodflow.bridge;
+
+/// The most a request head may occupy. A request line and one header fit in far less.
+pub const MAX_HEAD: u64 = 8192u64;
+
+/// One request, as much of it as this daemon has any use for.
+@derive(std.Eq, Show)
+pub struct Request {
+    pub method: str = "",
+    pub path: str = "",
+    /// The body as text, because the only body this daemon accepts is one JSON frame.
+    pub body: str = "",
+    /// The token from `Authorization: Bearer …`, and the only header value this daemon keeps. It is
+    /// never written to the trace, never echoed and never stored: it is compared and dropped.
+    pub bearer: str = "",
+}
+
+/// Why a request was not read.
+@derive(std.Eq, Show)
+pub enum HttpError {
+    /// The peer closed before a whole request arrived.
+    Closed,
+    /// More than [[MAX_HEAD]] bytes with no blank line in them.
+    HeadTooLarge,
+    /// A body longer than the cap the caller named.
+    BodyTooLarge { announced: u64 },
+    /// A request this reader does not accept.
+    Malformed { detail: str },
+}
+
+/// A sentence for the trace.
+pub fn HttpError.text(e: HttpError) -> str {
+    match e {
+        .Closed => "the peer closed before the request was complete",
+        .HeadTooLarge => "the request head is past the limit",
+        .BodyTooLarge { announced } => "the body announced ${announced} bytes, past the limit",
+        .Malformed { detail } => "the request could not be read: ${detail}",
+    }
+}
+
+/// The statuses this daemon can answer with, and no others.
+@derive(std.Eq, Copy, Show)
+pub enum Status {
+    Ok,
+    Accepted,
+    BadRequest,
+    Unauthorized,
+    NotFound,
+    MethodNotAllowed,
+    TooLarge,
+    Busy,
+    Internal,
+}
+
+/// The three-digit code.
+pub fn Status.code(s: Status) -> u16 {
+    match s {
+        .Ok => 200u16,
+        .Accepted => 202u16,
+        .BadRequest => 400u16,
+        .Unauthorized => 401u16,
+        .NotFound => 404u16,
+        .MethodNotAllowed => 405u16,
+        .TooLarge => 413u16,
+        .Busy => 429u16,
+        .Internal => 500u16,
+    }
+}
+
+/// The reason phrase, spelled the way a person reading a trace would want to see it.
+pub fn Status.reason(s: Status) -> str {
+    match s {
+        .Ok => "OK",
+        .Accepted => "Accepted",
+        .BadRequest => "Bad Request",
+        .Unauthorized => "Unauthorized",
+        .NotFound => "Not Found",
+        .MethodNotAllowed => "Method Not Allowed",
+        .TooLarge => "Payload Too Large",
+        .Busy => "Too Many Requests",
+        .Internal => "Internal Server Error",
+    }
+}
+
+/// The status each protocol error code is answered with.
+pub fn Status.for_code(code: str) -> Status {
+    if code == "unauthenticated" {
+        return .Unauthorized
+    }
+    if code == "too_large" {
+        return .TooLarge
+    }
+    if code == "busy" {
+        return .Busy
+    }
+    if code == "internal" {
+        return .Internal
+    }
+    .BadRequest
+}
+
+/// One blocking read into `into`, or `.None` when the socket failed.
+priv fn pull(fd: std.os.Fd, mut into: std.bytes.Bytes, cap: u64) -> Option<u64> needs { std.sys.Net } {
+    try {
+        .Some(std.sys.Net.recv_upto(fd, mut into, cap)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+/// The offset just past a `\r\n\r\n`, if the bytes so far contain one.
+pub fn head_end(raw: [u8]) -> Option<u64> {
+    let n: u64 = raw.len
+    if n < 4u64 {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i + 3u64 < n {
+        if raw[i] == 13u8 && raw[i + 1u64] == 10u8 && raw[i + 2u64] == 13u8 && raw[i + 3u64] == 10u8 {
+            return .Some(i + 4u64)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// The lowercase ASCII form of one byte, for header-name comparison.
+priv fn lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 {
+        return b + 32u8
+    }
+    b
+}
+
+/// Whether the bytes at `at` spell `name`, compared case-insensitively.
+priv fn word_at(raw: [u8], at: u64, to: u64, name: str) -> bool {
+    if at + name.len > to {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < name.len {
+        if lower(raw[at + i]) != lower(name.byte(i)) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// The first offset at or after `from` that is not a space.
+priv fn skip_spaces(raw: [u8], from: u64, head: u64) -> u64 {
+    let i: u64 = from
+    while i < head && raw[i] == 32u8 {
+        i = i + 1u64
+    }
+    i
+}
+
+/// The offset of the `\r` or `\n` that ends the line starting at `from`.
+priv fn line_end(raw: [u8], from: u64, head: u64) -> u64 {
+    let i: u64 = from
+    while i < head {
+        if raw[i] == 13u8 || raw[i] == 10u8 {
+            return i
+        }
+        i = i + 1u64
+    }
+    head
+}
+
+/// The decimal value of `raw[from..to]`, which must be all digits and must fit in a `u64`.
+priv fn digits(raw: [u8], from: u64, to: u64) -> u64 fails { HttpError } {
+    if to <= from {
+        fail HttpError.Malformed { detail: "a length with no digits" }
+    }
+    let value: u64 = 0u64
+    let i: u64 = from
+    while i < to {
+        let b: u8 = raw[i]
+        if b < 48u8 || b > 57u8 {
+            fail HttpError.Malformed { detail: "a length that is not a number" }
+        }
+        if value > 1844674407370955161u64 {
+            fail HttpError.Malformed { detail: "a length too large to hold" }
+        }
+        value = value * 10u64 + b.to_u64() - 48u64
+        i = i + 1u64
+    }
+    value
+}
+
+/// The bytes a header's value occupies, after the colon and any spaces.
+@derive(std.Eq, Copy, Show)
+pub struct Span {
+    pub from: u64,
+    pub to: u64,
+}
+
+/// The byte span of the value of header `name` in the head `raw[0..head]`, trailing spaces removed.
+///
+/// Two headers whose name matches are [[HttpError.Malformed]]: the daemon does not decide which of a
+/// pair a client meant.
+pub fn header_span(raw: [u8], head: u64, name: str) -> Option<Span> fails { HttpError } {
+    let found: Option<Span> = .None
+    let i: u64 = 0u64
+    while i < head {
+        let line_start: bool = i == 0u64 || raw[i - 1u64] == 10u8
+        if line_start && word_at(raw, i, head, name) {
+            let from_at: u64 = i + name.len
+            let from: u64 = skip_spaces(raw, from_at, head)
+            let to: u64 = line_end(raw, from, head)
+            match found {
+                .Some(_) => fail HttpError.Malformed { detail: "a header given twice" },
+                .None => {}
+            }
+            found = .Some(Span { from: from, to: to })
+        }
+        i = i + 1u64
+    }
+    found
+}
+
+/// The `Content-Length` in the head `raw[0..head]`, or 0 when the request named none.
+pub fn content_length(raw: [u8], head: u64) -> u64 fails { HttpError } {
+    let span: Option<Span> = header_span(raw, head, "content-length:")?
+    match span {
+        .Some(found) => digits(raw, found.from, found.to)?,
+        .None => 0u64,
+    }
+}
+
+/// The token from `Authorization: Bearer …`, or empty when the header is absent or not a bearer.
+///
+/// A scheme this daemon does not know is empty rather than an error: the request is then answered
+/// `unauthenticated`, which is the same answer a wrong token gets and says nothing about why.
+pub fn bearer_of(raw: [u8], head: u64) -> str fails { HttpError } {
+    let span: Option<Span> = header_span(raw, head, "authorization:")?
+    match span {
+        .Some(found) => {
+            if !word_at(raw, found.from, found.to, "bearer ") || found.from + 7u64 >= found.to {
+                return ""
+            }
+            clean(raw, found.from + 7u64, found.to)?
+        }
+        .None => "",
+    }
+}
+
+/// `raw[from..to]` as text, refusing bytes a request line or a header value may not carry.
+///
+/// A control byte, a space inside a header name or a non-ASCII byte would make the request ambiguous,
+/// and an ambiguous request is refused rather than repaired.
+priv fn clean(raw: [u8], from: u64, to: u64) -> str fails { HttpError } {
+    let i: u64 = from
+    while i < to {
+        let b: u8 = raw[i]
+        if b < 32u8 || b > 126u8 {
+            fail HttpError.Malformed { detail: "a control byte in the request" }
+        }
+        i = i + 1u64
+    }
+    try {
+        std.text.from_utf8_slice(raw[from..to])?
+    } catch {
+        _bad => fail HttpError.Malformed { detail: "a byte that is not UTF-8" },
+    }
+}
+
+/// `raw[from..to]` as UTF-8 text, which is what a body is: JSON text may name a file in any script,
+/// so only UTF-8 validity is checked here and the control-byte rule stays with the request line.
+priv fn slice_text(raw: [u8], from: u64, to: u64) -> str fails { HttpError } {
+    try {
+        std.text.from_utf8_slice(raw[from..to])?
+    } catch {
+        _bad => fail HttpError.Malformed { detail: "a body that is not UTF-8" },
+    }
+}
+
+/// Splits a finished request — head plus body — into the three values this daemon uses.
+///
+/// `head` is the offset just past the blank line, so the body starts there and is exactly as long as
+/// the `Content-Length` said. Anything a client sent past that length stays on the socket and is never
+/// read, because the connection is closed after one answer.
+pub fn parse(raw: [u8], head: u64, body_len: u64) -> Request fails { HttpError } {
+    if head == 0u64 {
+        fail HttpError.Malformed { detail: "no request line" }
+    }
+    let stop: u64 = line_end(raw, 0u64, head)
+    let first: u64 = std.bytes.find_byte(raw, 0u64, stop, 32u8)
+    if first >= stop {
+        fail HttpError.Malformed { detail: "a request line with no method" }
+    }
+    let second: u64 = std.bytes.find_byte(raw, first + 1u64, stop, 32u8)
+    let method: str = clean(raw, 0u64, first)?
+    let path: str = clean(raw, first + 1u64, second)?
+    let bearer: str = bearer_of(raw, head)?
+    let body: str = if body_len == 0u64 {
+        ""
+    } else {
+        slice_text(raw, head, head + body_len)?
+    }
+    Request { method: method, path: path, body: body, bearer: bearer }
+}
+
+/// Reads one whole request from `fd`.
+///
+/// A body longer than `max_body` is refused as soon as the head names it, so a hostile
+/// `Content-Length` costs one header parse rather than an allocation.
+pub fn read_request(fd: std.os.Fd, max_body: u64) -> Request
+    needs { std.sys.Net } fails { HttpError } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MAX_HEAD)
+    let head: u64 = 0u64
+    let known: bool = false
+    while !known {
+        if std.bytes.Bytes.len(buf) >= MAX_HEAD {
+            fail HttpError.HeadTooLarge
+        }
+        let read: Option<u64> = pull(fd, mut buf, 2048u64)
+        let .Some(got) = read else {
+            fail HttpError.Closed
+        }
+        if got == 0u64 {
+            fail HttpError.Closed
+        }
+        match head_end(std.bytes.Bytes.view_of(buf)) {
+            .Some(at) => {
+                head = at
+                known = true
+            }
+            .None => {}
+        }
+    }
+    let announced: u64 = content_length(std.bytes.Bytes.view_of(buf), head)?
+    if announced > max_body {
+        fail HttpError.BodyTooLarge { announced: announced }
+    }
+    let want: u64 = head + announced
+    while std.bytes.Bytes.len(buf) < want {
+        let read: Option<u64> = pull(fd, mut buf, 2048u64)
+        let .Some(got) = read else {
+            fail HttpError.Closed
+        }
+        if got == 0u64 {
+            fail HttpError.Closed
+        }
+    }
+    parse(std.bytes.Bytes.view_of(buf), head, announced)
+}
+
+/// One whole response as text: status line, the headers this daemon always sends, the body.
+pub fn render(status: Status, body: str) -> str {
+    let out: str = std.text.with_capacity(96u64 + body.len)
+    out.push("HTTP/1.1 ")
+    std.text.push_u64(mut out, Status.code(status).to_u64())
+    out.push(" ")
+    out.push(Status.reason(status))
+    out.push("\r\nContent-Type: application/json\r\nContent-Length: ")
+    std.text.push_u64(mut out, body.len)
+    out.push("\r\nConnection: close\r\n\r\n")
+    out.push(body)
+    out
+}
+
+/// Writes a whole response and half-closes the peer. The caller closes the descriptor.
+pub fn write_response(fd: std.os.Fd, status: Status, body: str) -> bool needs { std.sys.Net } {
+    let text: str = render(status, body)
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.from_vec(std.bytes.of_str(text))
+    try {
+        std.sys.Net.send(fd, bytes.view_of())?
+        std.sys.Net.shutdown_write(fd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
