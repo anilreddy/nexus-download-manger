@@ -24,7 +24,6 @@ pub const MAX_TEXT: u64 = 4096u64;
 /// What the extension is allowed to record about the original request, and nothing more: whether a
 /// session existed, never its value.
 @derive(std.Json, Show)
-@std.Json(omit_empty)
 pub struct Auth {
     @std.Json(rename: "hasReferer")
     pub has_referer: bool = false,
@@ -38,7 +37,6 @@ pub struct Auth {
 
 /// One thing to download.
 @derive(std.Json, Show)
-@std.Json(omit_empty)
 pub struct Item {
     pub url: str = "",
     pub filename: str = "",
@@ -53,7 +51,6 @@ pub struct Item {
 
 /// One rejection, named, so the popup can say which item failed rather than "1 failed".
 @derive(std.Json, Show)
-@std.Json(omit_empty)
 pub struct Rejection {
     pub url: str = "",
     pub code: str = "",
@@ -65,7 +62,6 @@ pub struct Rejection {
 /// `kind` is the protocol's `type`, renamed because `type` is a keyword in this language and
 /// `@std.Json(rename:)` is how a field says what it is on the wire.
 @derive(std.Json, Show)
-@std.Json(omit_empty)
 pub struct Envelope {
     pub v: u64 = PROTOCOL_VERSION,
     pub id: str = "",
@@ -75,6 +71,9 @@ pub struct Envelope {
     pub daemon: str = "",
     pub version: str = "",
     pub protocol: u64 = 0u64,
+    /// Omitted when empty, never sent as `""`: a client that stored a token must not read a blank one
+    /// back out of an answer that was not about pairing.
+    @std.Json(omit_empty)
     pub token: str = "",
     @std.Json(rename: "tokenHint")
     pub token_hint: Option<str> = .None,

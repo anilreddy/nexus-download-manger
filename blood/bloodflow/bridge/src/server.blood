@@ -117,7 +117,7 @@ pub fn Daemon.new(token: str, version: str, port: u16) -> Daemon {
     Daemon {
         queue: Queue.empty(),
         token: token.clone(),
-        version: version,
+        version: version.clone(),
         port: port,
         served: 0u64,
     }
@@ -128,7 +128,7 @@ pub fn Daemon.bounded(token: str, version: str, port: u16, limit: u64) -> Daemon
     Daemon {
         queue: Queue.bounded(limit),
         token: token.clone(),
-        version: version,
+        version: version.clone(),
         port: port,
         served: 0u64,
     }
